@@ -33,6 +33,9 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(args.first().map(String::as_str), Some("project" | "tasks")) {
+        return run_inspection(&args);
+    }
     if args.first().map(String::as_str) != Some("agent") {
         println!(
             "codex-orchestrator {}\nUsage: agent doctor|models|probe [options]",
@@ -310,6 +313,80 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ => return Err("expected doctor, models or probe".into()),
+    }
+    Ok(())
+}
+
+fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use codex_orchestrator::project::Project;
+    let command = args.first().map(String::as_str).unwrap_or("help");
+    let action = args.get(1).map(String::as_str).unwrap_or("help");
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    if action == "help" || action == "--help" {
+        println!(
+            "project show [--root DIR] | tasks list [--root DIR] | tasks show ID [--root DIR] [--model MODEL] [--effort EFFORT]"
+        );
+        return Ok(());
+    }
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let project = Project::load(root)?;
+    match (command, action) {
+        ("project", "show") => println!(
+            "schema_version={} root={} tasks_dir={} base_branch={} remote={} workspace={} network={} approval_mode={} default_model={} default_effort={} tasks={}",
+            project.config.schema_version,
+            project.root.display(),
+            project.config.tasks_dir,
+            project.config.base_branch,
+            project.config.remote,
+            project.config.workspace.strategy,
+            project.config.policy.network,
+            project.config.policy.approval_mode,
+            project.config.defaults.model,
+            project.config.defaults.effort,
+            project.tasks.len()
+        ),
+        ("tasks", "list") => {
+            for task in &project.tasks {
+                println!(
+                    "{} {} sha256:{}",
+                    task.metadata.id,
+                    task.path.file_name().unwrap_or_default().to_string_lossy(),
+                    task.sha256
+                );
+            }
+        }
+        ("tasks", "show") => {
+            let id = args.get(2).ok_or("tasks show requires task ID")?;
+            let task = project
+                .tasks
+                .iter()
+                .find(|t| t.metadata.id == *id)
+                .ok_or("unknown task ID")?;
+            let effective = project.effective(
+                task,
+                value("--model").as_deref(),
+                value("--effort").as_deref(),
+            )?;
+            println!(
+                "id={} sha256={} model={} effort={} network={} approval_mode={}",
+                id,
+                task.sha256,
+                effective.model,
+                effective.effort,
+                effective.network,
+                effective.approval_mode
+            );
+            println!("preflight={:?}", effective.preflight);
+            println!("validation={:?}", effective.validation);
+        }
+        _ => return Err("expected project show or tasks list|show".into()),
     }
     Ok(())
 }

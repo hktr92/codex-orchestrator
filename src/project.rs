@@ -1,0 +1,549 @@
+//! Read-only project configuration and canonical EPS task discovery.
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub schema_version: u32,
+    pub tasks_dir: String,
+    pub base_branch: String,
+    pub remote: String,
+    pub workspace: WorkspaceConfig,
+    pub defaults: DefaultsConfig,
+    pub policy: PolicyConfig,
+    pub commands: CommandsConfig,
+    pub runtime: RuntimeConfig,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    pub strategy: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultsConfig {
+    pub model: String,
+    pub effort: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    pub network: bool,
+    pub approval_mode: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandsConfig {
+    pub preflight: Vec<Vec<String>>,
+    pub validation: Vec<Vec<String>>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeConfig {
+    pub startup_timeout_seconds: u64,
+    pub request_timeout_seconds: u64,
+    pub shutdown_timeout_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskMetadata {
+    pub id: String,
+    pub codex: TaskCodex,
+    pub depends_on: Vec<String>,
+    pub preflight: Vec<Vec<String>>,
+    pub validation: Vec<Vec<String>>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCodex {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct TaskSpec {
+    pub metadata: TaskMetadata,
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+#[derive(Clone, Debug)]
+pub struct Project {
+    pub root: PathBuf,
+    pub config: ProjectConfig,
+    pub tasks: Vec<TaskSpec>,
+}
+#[derive(Clone, Debug)]
+pub struct EffectiveTask {
+    pub model: String,
+    pub effort: String,
+    pub network: bool,
+    pub approval_mode: String,
+    pub preflight: Vec<Vec<String>>,
+    pub validation: Vec<Vec<String>>,
+}
+
+fn invalid(message: impl Into<String>) -> String {
+    message.into()
+}
+fn valid_effort(s: &str) -> bool {
+    matches!(
+        s,
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+fn validate_commands(commands: &[Vec<String>], name: &str) -> Result<(), String> {
+    for (i, argv) in commands.iter().enumerate() {
+        if argv.is_empty() || argv.iter().any(|arg| arg.trim().is_empty()) {
+            return Err(invalid(format!(
+                "{name}[{i}] must be a nonempty argv array"
+            )));
+        }
+    }
+    Ok(())
+}
+fn safe_relative_path(s: &str) -> bool {
+    let p = Path::new(s);
+    !s.is_empty()
+        && s.split('/').all(|part| !part.is_empty() && part != ".")
+        && !p.is_absolute()
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+impl ProjectConfig {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let c: Self =
+            toml::from_str(text).map_err(|e| format!("invalid orchestrator.toml: {e}"))?;
+        c.validate()?;
+        Ok(c)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err(invalid(format!(
+                "unsupported schema_version {}; supported version is 1",
+                self.schema_version
+            )));
+        }
+        if !safe_relative_path(&self.tasks_dir) {
+            return Err(invalid("tasks_dir must be a safe repository-relative path"));
+        }
+        if self.base_branch.trim().is_empty() || self.remote.trim().is_empty() {
+            return Err(invalid("base_branch and remote must be nonempty"));
+        }
+        if self.workspace.strategy != "batch-worktree"
+            && self.workspace.strategy != "existing-checkout"
+        {
+            return Err(invalid(
+                "workspace.strategy must be batch-worktree or existing-checkout",
+            ));
+        }
+        if self.defaults.model.trim().is_empty() || !valid_effort(&self.defaults.effort) {
+            return Err(invalid("invalid default model or effort"));
+        }
+        if self.policy.approval_mode != "on-request" && self.policy.approval_mode != "never" {
+            return Err(invalid("policy.approval_mode must be on-request or never"));
+        }
+        validate_commands(&self.commands.preflight, "commands.preflight")?;
+        validate_commands(&self.commands.validation, "commands.validation")?;
+        if self.runtime.startup_timeout_seconds == 0
+            || self.runtime.request_timeout_seconds == 0
+            || self.runtime.shutdown_timeout_seconds == 0
+            || self.runtime.startup_timeout_seconds > 300
+            || self.runtime.request_timeout_seconds > 3600
+            || self.runtime.shutdown_timeout_seconds > 60
+        {
+            return Err(invalid(
+                "runtime timeouts must be positive and within bounds (300/3600/60 seconds)",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Project {
+    pub fn load(root: impl AsRef<Path>) -> Result<Self, String> {
+        let root = root
+            .as_ref()
+            .canonicalize()
+            .map_err(|e| format!("invalid project root: {e}"))?;
+        if !root.is_dir() {
+            return Err("project root must be a directory".into());
+        }
+        let config_path = root.join("orchestrator.toml");
+        let text =
+            fs::read_to_string(&config_path).map_err(|e| format!("read orchestrator.toml: {e}"))?;
+        let config = ProjectConfig::parse(&text)?;
+        let tasks_path = root
+            .join(&config.tasks_dir)
+            .canonicalize()
+            .map_err(|e| format!("resolve tasks directory: {e}"))?;
+        if !tasks_path.starts_with(&root) || !tasks_path.is_dir() {
+            return Err("tasks_dir resolves outside project root or is not a directory".into());
+        }
+        let mut paths: Vec<_> = fs::read_dir(&tasks_path)
+            .map_err(|e| format!("read tasks directory: {e}"))?
+            .map(|e| e.map(|e| e.path()).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        paths.sort();
+        let mut tasks = Vec::new();
+        for path in paths {
+            if !path.is_file()
+                || path.extension().and_then(|e| e.to_str()) != Some("md")
+                || path.file_name().and_then(|n| n.to_str()) == Some("README.md")
+            {
+                continue;
+            }
+            let canonical_task = path
+                .canonicalize()
+                .map_err(|e| format!("resolve task file: {e}"))?;
+            if !canonical_task.starts_with(&tasks_path) {
+                return Err(format!(
+                    "task file {} resolves outside tasks directory",
+                    path.display()
+                ));
+            }
+            let path = canonical_task;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("read task {}: {e}", path.display()))?;
+            let metadata = parse_task(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            let filename = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if filename != metadata.id
+                && !filename
+                    .strip_prefix(&metadata.id)
+                    .is_some_and(|suffix| suffix.starts_with('-') && suffix.len() > 1)
+            {
+                return Err(format!(
+                    "{} filename does not match task id {}",
+                    path.display(),
+                    metadata.id
+                ));
+            }
+            tasks.push(TaskSpec {
+                metadata,
+                path,
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                bytes,
+            });
+        }
+        let mut ids = BTreeSet::new();
+        for task in &tasks {
+            if !ids.insert(task.metadata.id.clone()) {
+                return Err(format!("duplicate task id {}", task.metadata.id));
+            }
+        }
+        for task in &tasks {
+            for dep in &task.metadata.depends_on {
+                if dep == &task.metadata.id {
+                    return Err(format!("{} depends on itself", dep));
+                }
+                if !ids.contains(dep) {
+                    return Err(format!(
+                        "{} has unknown dependency {}",
+                        task.metadata.id, dep
+                    ));
+                }
+            }
+        }
+        tasks.sort_by(|a, b| a.metadata.id.cmp(&b.metadata.id));
+        Ok(Self {
+            root,
+            config,
+            tasks,
+        })
+    }
+    pub fn effective(
+        &self,
+        task: &TaskSpec,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<EffectiveTask, String> {
+        let model = model_override
+            .or(task.metadata.codex.model.as_deref())
+            .unwrap_or(&self.config.defaults.model)
+            .to_owned();
+        let effort = effort_override
+            .or(task.metadata.codex.effort.as_deref())
+            .unwrap_or(&self.config.defaults.effort)
+            .to_owned();
+        if model.trim().is_empty() || !valid_effort(&effort) {
+            return Err("invalid explicit model or effort override".into());
+        }
+        Ok(EffectiveTask {
+            model,
+            effort,
+            network: self.config.policy.network,
+            approval_mode: self.config.policy.approval_mode.clone(),
+            preflight: self
+                .config
+                .commands
+                .preflight
+                .iter()
+                .chain(&task.metadata.preflight)
+                .cloned()
+                .collect(),
+            validation: self
+                .config
+                .commands
+                .validation
+                .iter()
+                .chain(&task.metadata.validation)
+                .cloned()
+                .collect(),
+        })
+    }
+}
+pub fn parse_task(bytes: &[u8]) -> Result<TaskMetadata, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "task must be UTF-8".to_owned())?;
+    let mut lines = text.split_inclusive('\n');
+    if lines.next() != Some("---\n") {
+        return Err("expected EPS frontmatter opening delimiter".into());
+    }
+    let mut frontmatter = String::new();
+    let mut closed = false;
+    for line in lines {
+        if line == "---\n" || line == "---" {
+            closed = true;
+            break;
+        }
+        frontmatter.push_str(line);
+    }
+    if !closed {
+        return Err("unterminated EPS frontmatter".into());
+    }
+    let m: TaskMetadata = serde_json::from_str(&frontmatter)
+        .map_err(|e| format!("malformed EPS JSON metadata: {e}"))?;
+    if !valid_task_id(&m.id) {
+        return Err(format!("invalid task id {}", m.id));
+    }
+    if m.codex
+        .model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty())
+        || m.codex
+            .effort
+            .as_deref()
+            .is_some_and(|effort| !valid_effort(effort))
+    {
+        return Err("invalid task model or effort".into());
+    }
+    validate_commands(&m.preflight, "preflight")?;
+    if m.validation.is_empty() {
+        return Err("validation must contain at least one command".into());
+    }
+    validate_commands(&m.validation, "validation")?;
+    let mut deps = BTreeSet::new();
+    for dep in &m.depends_on {
+        if !valid_task_id(dep) {
+            return Err(format!("invalid dependency id {dep}"));
+        }
+        if !deps.insert(dep) {
+            return Err(format!("duplicate dependency {dep}"));
+        }
+    }
+    Ok(m)
+}
+fn valid_task_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[0] == b'B'
+        && b[1].is_ascii_digit()
+        && b[2] == b'-'
+        && b[3..].iter().all(u8::is_ascii_digit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fn root() -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "orchestrator-project-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(p.join("tasks")).unwrap();
+        p
+    }
+    fn config(tasks_dir: &str) -> String {
+        format!(
+            r#"schema_version=1
+tasks_dir="{tasks_dir}"
+base_branch="main"
+remote="origin"
+[workspace]
+strategy="batch-worktree"
+[defaults]
+model="gpt-6-luna"
+effort="medium"
+[policy]
+network=false
+approval_mode="never"
+[commands]
+preflight=[["printf","project-preflight"]]
+validation=[["printf","project-validation"]]
+[runtime]
+startup_timeout_seconds=10
+request_timeout_seconds=30
+shutdown_timeout_seconds=3
+"#
+        )
+    }
+    fn task(id: &str, deps: &str) -> String {
+        format!(
+            "---\n{{\"id\":\"{id}\",\"codex\":{{\"model\":\"gpt-6-luna\",\"effort\":\"medium\"}},\"depends_on\":{deps},\"preflight\":[[\"echo\",\"ok\"]],\"validation\":[[\"echo\",\"ok\"]]}}\n---\n# {id}\n"
+        )
+    }
+    fn write_config(root: &Path, text: &str) {
+        fs::write(root.join("orchestrator.toml"), text).unwrap();
+    }
+    #[test]
+    fn config_versions_paths_commands_and_settings_are_validated() {
+        let mut c = ProjectConfig::parse(&config("tasks")).unwrap();
+        assert_eq!(c.schema_version, 1);
+        assert!(ProjectConfig::parse(&config("../tasks")).is_err());
+        assert!(ProjectConfig::parse(&config("/tmp/tasks")).is_err());
+        assert!(ProjectConfig::parse(&config("tasks//sub")).is_err());
+        let badver = config("tasks").replace("schema_version=1", "schema_version=9");
+        assert!(
+            ProjectConfig::parse(&badver)
+                .unwrap_err()
+                .contains("unsupported schema_version")
+        );
+        let unknown = format!("{}unknown=true\n", config("tasks"));
+        assert!(ProjectConfig::parse(&unknown).is_err());
+        c.commands.preflight.push(vec![]);
+        assert!(c.validate().is_err());
+        let bounded =
+            config("tasks").replace("request_timeout_seconds=30", "request_timeout_seconds=3601");
+        assert!(ProjectConfig::parse(&bounded).is_err());
+    }
+    #[test]
+    fn parses_exact_eps_bytes_and_stable_sha256() {
+        let bytes = task("B1-0001", "[]").into_bytes();
+        let parsed = parse_task(&bytes).unwrap();
+        assert_eq!(parsed.id, "B1-0001");
+        let dir = root();
+        write_config(&dir, &config("tasks"));
+        fs::write(dir.join("tasks/B1-0001.md"), &bytes).unwrap();
+        fs::write(dir.join("tasks/README.md"), "not a task").unwrap();
+        let a = Project::load(&dir).unwrap();
+        let b = Project::load(&dir).unwrap();
+        assert_eq!(a.tasks.len(), 1);
+        assert_eq!(a.tasks[0].bytes, bytes);
+        assert_eq!(a.tasks[0].sha256, b.tasks[0].sha256);
+        assert_eq!(a.tasks[0].sha256, format!("{:x}", Sha256::digest(&bytes)));
+        let effective = a
+            .effective(&a.tasks[0], Some("custom-model"), Some("high"))
+            .unwrap();
+        assert_eq!(effective.model, "custom-model");
+        assert_eq!(effective.effort, "high");
+        assert_eq!(effective.preflight.len(), 2);
+        assert_eq!(effective.validation.len(), 2);
+    }
+    #[test]
+    fn uses_project_defaults_when_task_omits_model_and_effort() {
+        let dir = root();
+        write_config(&dir, &config("tasks"));
+        let bytes = task("B1-0001", "[]").replace(
+            "\"codex\":{\"model\":\"gpt-6-luna\",\"effort\":\"medium\"}",
+            "\"codex\":{}",
+        );
+        fs::write(dir.join("tasks/B1-0001.md"), bytes).unwrap();
+        let project = Project::load(&dir).unwrap();
+        let effective = project.effective(&project.tasks[0], None, None).unwrap();
+        assert_eq!(effective.model, "gpt-6-luna");
+        assert_eq!(effective.effort, "medium");
+    }
+    #[test]
+    fn rejects_malformed_frontmatter_invalid_metadata_and_empty_validation() {
+        for bytes in [
+            b"# no metadata".as_slice(),
+            b"---\n{bad}\n---\n",
+            b"---\n{\"id\":\"B1-0001\"}\n---\n",
+        ] {
+            assert!(parse_task(bytes).is_err());
+        }
+        let empty_validation = task("B1-0001", "[]")
+            .replace("\"validation\":[[\"echo\",\"ok\"]]", "\"validation\":[]");
+        assert!(parse_task(empty_validation.as_bytes()).is_err());
+    }
+    #[test]
+    fn rejects_duplicate_unknown_self_and_filename_mismatch() {
+        let dir = root();
+        write_config(&dir, &config("tasks"));
+        fs::write(
+            dir.join("tasks/B1-0001.md"),
+            task("B1-0001", "[\"B9-9999\"]"),
+        )
+        .unwrap();
+        assert!(
+            Project::load(&dir)
+                .unwrap_err()
+                .contains("unknown dependency")
+        );
+        fs::write(
+            dir.join("tasks/B1-0001.md"),
+            task("B1-0001", "[\"B1-0001\"]"),
+        )
+        .unwrap();
+        assert!(
+            Project::load(&dir)
+                .unwrap_err()
+                .contains("depends on itself")
+        );
+        fs::write(dir.join("tasks/B1-0001.md"), task("B1-0002", "[]")).unwrap();
+        assert!(
+            Project::load(&dir)
+                .unwrap_err()
+                .contains("filename does not match")
+        );
+    }
+    #[test]
+    fn rejects_duplicate_ids_and_escaping_task_symlinks() {
+        let dir = root();
+        write_config(&dir, &config("tasks"));
+        fs::write(dir.join("tasks/B1-0001.md"), task("B1-0001", "[]")).unwrap();
+        fs::write(dir.join("tasks/B1-0001-copy.md"), task("B1-0001", "[]")).unwrap();
+        assert!(
+            Project::load(&dir)
+                .unwrap_err()
+                .contains("duplicate task id")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = root().join("outside.md");
+            fs::write(&outside, task("B1-0002", "[]")).unwrap();
+            fs::remove_file(dir.join("tasks/B1-0001-copy.md")).unwrap();
+            symlink(outside, dir.join("tasks/B1-0002-escape.md")).unwrap();
+            assert!(
+                Project::load(&dir)
+                    .unwrap_err()
+                    .contains("outside tasks directory")
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rejects_task_directory_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let dir = root();
+        let outside = root().join("tasks");
+        fs::remove_dir(dir.join("tasks")).unwrap();
+        symlink(&outside, dir.join("tasks")).unwrap();
+        write_config(&dir, &config("tasks"));
+        assert!(
+            Project::load(&dir)
+                .unwrap_err()
+                .contains("outside project root")
+        );
+    }
+}
