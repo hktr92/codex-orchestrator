@@ -344,6 +344,12 @@ async fn unattended_policy_overrides_permissive_decisions_and_correlates_request
         panic!("expected command approval request");
     };
     let duplicate = command.clone();
+    let mut tampered = command.clone();
+    tampered.params["command"] = json!("different command");
+    assert!(matches!(
+        adapter.answer_server_request(tampered, RequestDecision::Accept).await,
+        Err(AdapterError::Malformed(_))
+    ));
     adapter
         .answer_server_request(command, RequestDecision::Accept)
         .await
@@ -390,6 +396,8 @@ async fn unattended_policy_overrides_permissive_decisions_and_correlates_request
         raw.pointer("/response/error/code").and_then(|v| v.as_i64()),
         Some(-32800)
     );
+
+    assert!(adapter.input_blocked());
 
     let Some(RuntimeEvent::ServerRequest(mismatch)) = adapter.next_event().await.unwrap() else {
         panic!("expected identity mismatch request");
@@ -481,4 +489,88 @@ async fn interactive_explicit_approval_is_the_only_path_that_accepts() {
         Some("A")
     );
     drop(adapter);
+}
+
+#[tokio::test]
+async fn known_informational_events_do_not_poison_a_completed_turn() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-normal-events"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    adapter.start_turn("prompt", None, None).await.unwrap();
+    let mut observed = 0;
+    loop {
+        match adapter.next_event().await.unwrap().unwrap() {
+            RuntimeEvent::Metadata { .. } => observed += 1,
+            RuntimeEvent::Completed(result) => {
+                assert_eq!(result.status, TurnStatus::Completed);
+                break;
+            }
+            RuntimeEvent::UnknownCritical { method, .. } => panic!("unexpected critical: {method}"),
+            _ => {}
+        }
+    }
+    assert_eq!(observed, 8);
+    adapter.start_turn("next", None, None).await.unwrap();
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn active_resumed_thread_cannot_start_another_turn() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-resume-active"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        adapter.resume_thread(ThreadId("thr_fixture".into())).await,
+        Err(AdapterError::UnknownOutcome(_))
+    ));
+    assert!(matches!(
+        adapter.start_turn("must not start", None, None).await,
+        Err(AdapterError::UnknownOutcome(_))
+    ));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_a_sent_start_future_does_not_unlock_the_adapter() {
+    let workspace = std::env::temp_dir().join(format!(
+        "orchestrator-cancel-start-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&workspace).unwrap();
+    let mut policy = policy(ApprovalMode::Interactive, false);
+    policy.cwd = workspace.clone();
+    let mut adapter = CodexAdapter::connect(config("adapter-cancel-start"), policy)
+        .await
+        .unwrap();
+    adapter.start_thread().await.unwrap();
+    let received = workspace.join("turn-received");
+    {
+        let start = adapter.start_turn("first", None, None);
+        tokio::pin!(start);
+        tokio::select! {
+            result = &mut start => panic!("unexpected start result: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !received.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }) => result.unwrap(),
+        }
+    }
+    assert!(matches!(
+        adapter.start_turn("must not repeat", None, None).await,
+        Err(AdapterError::UnknownOutcome(_))
+    ));
+    adapter.shutdown().await;
+    std::fs::remove_dir_all(workspace).unwrap();
 }

@@ -9,7 +9,7 @@ use crate::{Event as WireEvent, Transport, TransportError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     time::Duration,
 };
@@ -244,7 +244,8 @@ pub struct CodexAdapter {
     uncertain: bool,
     unresolved_protocol: bool,
     answered_requests: HashSet<String>,
-    pending_server_requests: HashSet<String>,
+    pending_server_requests: HashMap<String, crate::ServerRequest>,
+    input_blocked: bool,
     effective_policy: Option<Value>,
 }
 
@@ -264,7 +265,8 @@ impl CodexAdapter {
             uncertain: false,
             unresolved_protocol: false,
             answered_requests: HashSet::new(),
-            pending_server_requests: HashSet::new(),
+            pending_server_requests: HashMap::new(),
+            input_blocked: false,
             effective_policy: None,
         })
     }
@@ -276,6 +278,11 @@ impl CodexAdapter {
     /// Opaque server-returned approval and sandbox fields, retained after policy verification.
     pub fn effective_policy(&self) -> Option<&Value> {
         self.effective_policy.as_ref()
+    }
+
+    /// Required user input was cancelled during the current or most recent turn.
+    pub fn input_blocked(&self) -> bool {
+        self.input_blocked
     }
 
     pub async fn start_thread(&mut self) -> Result<ThreadId, AdapterError> {
@@ -291,6 +298,8 @@ impl CodexAdapter {
             "approvalPolicy":self.policy.approval(),
             "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
         });
+        // Set the guard before awaiting: dropping this future must not unlock a possibly sent start.
+        self.uncertain = true;
         let result = match self.transport.request("thread/start", params).await {
             Ok(result) => result,
             Err(error) if error.outcome_unknown => {
@@ -299,7 +308,10 @@ impl CodexAdapter {
                     "thread/start outcome unknown; do not retry on this adapter: {error}"
                 )));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                self.uncertain = false;
+                return Err(error.into());
+            }
         };
         if let Err(error) = self.policy.verify(&result) {
             self.uncertain = true;
@@ -318,6 +330,7 @@ impl CodexAdapter {
         };
         let id = ThreadId(id);
         self.thread = Some(id.clone());
+        self.uncertain = false;
         Ok(id)
     }
 
@@ -327,6 +340,7 @@ impl CodexAdapter {
                 "adapter already owns a thread or uncertain session".into(),
             ));
         }
+        self.uncertain = true;
         let result = match self.transport.request("thread/resume", json!({
             "threadId":thread_id.0, "cwd":self.policy.cwd, "model":self.policy.model,
             "sandbox":"workspace-write", "approvalPolicy":self.policy.approval(),
@@ -338,7 +352,10 @@ impl CodexAdapter {
                 self.uncertain = true;
                 return Err(AdapterError::UnknownOutcome(format!("thread/resume outcome unknown for {}: {error}", thread_id.0)));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                self.uncertain = false;
+                return Err(error.into());
+            }
         };
         if let Err(error) = self.policy.verify(&result) {
             self.thread = Some(thread_id);
@@ -366,6 +383,16 @@ impl CodexAdapter {
             });
         }
         self.thread = Some(thread_id);
+        if result.pointer("/thread/status/type").and_then(Value::as_str) != Some("idle")
+            || result.pointer("/thread/turns").and_then(Value::as_array).is_some_and(|turns| {
+                turns.iter().any(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
+            })
+        {
+            return Err(AdapterError::UnknownOutcome(
+                "resumed thread is not confirmed idle; reconcile before starting another turn".into(),
+            ));
+        }
+        self.uncertain = false;
         Ok(())
     }
 
@@ -412,6 +439,7 @@ impl CodexAdapter {
         if let Some(schema) = output_schema {
             params["outputSchema"] = schema;
         }
+        self.uncertain = true;
         let result = match self.transport.request("turn/start", params).await {
             Ok(value) => value,
             Err(error) if error.outcome_unknown => {
@@ -421,7 +449,10 @@ impl CodexAdapter {
                     thread_id.0
                 )));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                self.uncertain = false;
+                return Err(error.into());
+            }
         };
         let turn = result.get("turn").ok_or_else(|| {
             self.uncertain = true;
@@ -448,6 +479,8 @@ impl CodexAdapter {
                 .to_owned(),
         );
         self.active_turn = Some(id.clone());
+        self.input_blocked = false;
+        self.uncertain = false;
         Ok(id)
     }
 
@@ -535,11 +568,12 @@ impl CodexAdapter {
         if self.pending_server_requests.len() >= 128
             || self.answered_requests.len() >= 4096
             || self.answered_requests.contains(&key)
-            || !self.pending_server_requests.insert(key)
+            || self.pending_server_requests.contains_key(&key)
         {
             self.uncertain = true;
             return Err(AdapterError::UnknownOutcome("server request identity was reused or bounded request tracking capacity was exceeded".into()));
         }
+        self.pending_server_requests.insert(key, request.clone());
         Ok(())
     }
 
@@ -550,11 +584,15 @@ impl CodexAdapter {
         decision: RequestDecision,
     ) -> Result<(), AdapterError> {
         let key = request.id.to_string();
-        if !self.pending_server_requests.contains(&key) || self.answered_requests.contains(&key) {
+        let original = self.pending_server_requests.get(&key).ok_or_else(|| {
+            AdapterError::Malformed("server request is fabricated, stale, or already answered".into())
+        })?;
+        if original.method != request.method || original.params != request.params {
             return Err(AdapterError::Malformed(
-                "server request is fabricated, stale, or already answered".into(),
+                "server request payload differs from the original".into(),
             ));
         }
+        let request = original.clone();
         let is_supported = matches!(
             request.method.as_str(),
             "item/commandExecution/requestApproval"
@@ -634,6 +672,10 @@ impl CodexAdapter {
                     json!(answers)
                 }
                 RequestDecision::Cancel | RequestDecision::Decline => {
+                    // Unknown isBlocking is treated conservatively as required input.
+                    if request.params.get("isBlocking").and_then(Value::as_bool) != Some(false) {
+                        self.input_blocked = true;
+                    }
                     self.transport
                         .respond_server_error(request.id, -32800, "user input cancelled by client")
                         .await?;
@@ -817,6 +859,25 @@ impl CodexAdapter {
                     raw: p.clone(),
                 })
             }
+            // Known informational notifications from the audited 0.173.0 schema.
+            // These do not independently establish a terminal result or change policy.
+            "thread/status/changed"
+            | "turn/diff/updated"
+            | "turn/plan/updated"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/summaryPartAdded"
+            | "item/reasoning/textDelta"
+            | "item/fileChange/outputDelta"
+            | "item/mcpToolCall/progress"
+            | "item/fileChange/patchUpdated"
+            | "item/commandExecution/terminalInteraction"
+            | "item/plan/delta"
+            | "thread/compacted" => Ok(RuntimeEvent::Metadata {
+                method: event.method,
+                thread_id: thread,
+                turn_id: turn,
+                raw: p.clone(),
+            }),
             "error" | "turn/error" => Ok(RuntimeEvent::Error {
                 thread_id: thread,
                 turn_id: turn,

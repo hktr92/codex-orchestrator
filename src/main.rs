@@ -276,6 +276,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             println!("terminal status: {:?}", terminal.status);
+            let input_blocked = adapter.input_blocked();
             adapter.shutdown().await;
             if unresolved_critical {
                 return Err(Box::new(ExitSignal(
@@ -284,6 +285,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 )));
             }
             match terminal.status {
+                codex_orchestrator::codex::TurnStatus::Completed if input_blocked => {
+                    return Err(Box::new(ExitSignal(5, "turn completed but required user input was cancelled".into())));
+                }
                 codex_orchestrator::codex::TurnStatus::Completed => {}
                 codex_orchestrator::codex::TurnStatus::Interrupted => {
                     return Err(Box::new(ExitSignal(3, "turn was interrupted".into())));

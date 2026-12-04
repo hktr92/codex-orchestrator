@@ -59,6 +59,6 @@ fn default_probe_stays_non_model_and_completed_turn_is_the_only_success() {
     assert_eq!(non_tty.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&non_tty.stderr).contains("a terminal is unavailable"));
     let non_tty_input = invoke("cli-input", true);
-    assert_eq!(non_tty_input.status.code(), Some(0));
+    assert_eq!(non_tty_input.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&non_tty_input.stderr).contains("a terminal is unavailable"));
 }

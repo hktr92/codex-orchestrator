@@ -416,6 +416,9 @@ async fn writer_task(
 ) {
     let mut fatal_rx = fatal.subscribe();
     loop {
+        if fatal_rx.borrow().is_some() {
+            break;
+        }
         let outbound = tokio::select! {
             biased;
             _ = fatal_rx.changed() => {
@@ -440,9 +443,16 @@ async fn writer_task(
             return;
         }
         bytes.push(b'\n');
-        let write_result = match stdin.write_all(&bytes).await {
-            Ok(()) => stdin.flush().await,
-            Err(e) => Err(e),
+        if fatal_rx.borrow().is_some() {
+            break;
+        }
+        let write_result = tokio::select! {
+            biased;
+            _ = fatal_rx.changed() => break,
+            result = async {
+                stdin.write_all(&bytes).await?;
+                stdin.flush().await
+            } => result,
         };
         if let Err(e) = write_result {
             let failure = error(

@@ -217,7 +217,8 @@ fn main() {
                     } else {
                         json!([cwd])
                     };
-                    let mut result = json!({"thread":{"id":thread_id},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
+                    let thread_status = if mode == "adapter-resume-active" { json!({"type":"active","activeFlags":[]}) } else { json!({"type":"idle"}) };
+                    let mut result = json!({"thread":{"id":thread_id,"status":thread_status,"turns":[]},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
                     if mode == "adapter-policy-missing" {
                         result.as_object_mut().unwrap().remove("cwd");
                     }
@@ -227,6 +228,11 @@ fn main() {
                     json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"]},"turns":[]}}),
                 ),
                 "turn/start" => {
+                    if mode == "adapter-cancel-start" {
+                        // Signal receipt through the filesystem, then deliberately withhold the reply.
+                        std::fs::write(message["params"]["cwd"].as_str().unwrap_or(".").to_owned() + "/turn-received", b"1").unwrap();
+                        continue;
+                    }
                     if mode == "adapter-disconnect" {
                         emit(json!({"method":"fixture/turn-start-count","params":{"count":1}}));
                         break;
@@ -261,6 +267,11 @@ fn main() {
                     } else {
                         "completed"
                     };
+                    if mode == "adapter-normal-events" {
+                        for method in ["thread/status/changed", "turn/diff/updated", "turn/plan/updated", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress"] {
+                            emit(json!({"method":method,"params":{"threadId":thread_id,"turnId":"turn_fixture"}}));
+                        }
+                    }
                     if mode == "adapter-lifecycle" {
                         emit(
                             json!({"method":"thread/started","params":{"thread":{"id":thread_id}}}),

@@ -36,7 +36,7 @@ For an explicitly interactive smoke, add `--interactive` in a real terminal. The
 ./target/debug/codex-orchestrator agent probe --live-turn --workspace "$SMOKE_DIR" --model '<exact-model-id-from-agent-models>' --interactive
 ```
 
-Exit codes are `0` only for matching `turn/completed` status `completed` with no unresolved critical event, `2` for operational error or failed turn, `3` for an interrupted turn confirmed by matching terminal evidence, and `4` for unknown or malformed outcome. Ctrl-C sends an interrupt request and performs bounded shutdown. The request acknowledgement alone is not interruption confirmation; absent matching terminal evidence exits `4`.
+Exit codes are `0` only for matching `turn/completed` status `completed` with no unresolved critical event, `2` for operational error or failed turn, `3` for an interrupted turn confirmed by matching terminal evidence, `4` for unknown or malformed outcome, and `5` for completed turns with cancelled required user input. Ctrl-C sends an interrupt request and performs bounded shutdown. The request acknowledgement alone is not interruption confirmation; absent matching terminal evidence exits `4`.
 
 ## Process restart and same-thread resume
 
@@ -46,7 +46,7 @@ After the first command exits successfully, record its thread ID and run the sam
 ./target/debug/codex-orchestrator agent probe --live-turn --workspace "$SMOKE_DIR" --model '<exact-model-id-from-agent-models>' --resume-thread '<recorded-thread-id>'
 ```
 
-The new process performs a fresh handshake, resumes only the supplied thread ID, checks the server-returned effective approval, sandbox/network, cwd, and writable roots, then prints the new turn ID. Unexpected or unobservable required policy blocks the turn. Do not substitute another thread ID. Press Ctrl-C to stop an active smoke turn. The CLI asks the adapter to interrupt, waits a bounded interval for the matching terminal event, then closes stdin and reaps the child. It reports whether the interrupt request was acknowledged and matching terminal status. An interrupt acknowledgement is only a cancellation request; `turn/completed` with interrupted status is the confirmation. Missing terminal evidence is unknown, never success.
+The new process performs a fresh handshake, resumes only the supplied thread ID, checks the server-returned effective approval, sandbox/network, cwd, and writable roots, then prints the new turn ID. Unexpected or unobservable required policy blocks the turn. The resumed thread must be confirmed idle; active or uncertain threads are rejected pending explicit reconciliation. Do not substitute another thread ID. Press Ctrl-C to stop an active smoke turn. The CLI asks the adapter to interrupt, waits a bounded interval for the matching terminal event, then closes stdin and reaps the child. It reports whether the interrupt request was acknowledged and matching terminal status. An interrupt acknowledgement is only a cancellation request; `turn/completed` with interrupted status is the confirmation. Missing terminal evidence is unknown, never success.
 
 ## Evidence record
 
