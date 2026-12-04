@@ -92,7 +92,7 @@ async fn late_response_after_timeout_does_not_corrupt_later_correlation() {
 async fn malformed_unknown_and_oversized_frames_fail_connect_explicitly() {
     for mode in ["malformed", "unknown", "oversized"] {
         let mut cfg = config(mode);
-        cfg.max_frame_bytes = 64;
+        cfg.max_frame_bytes = 256;
         let transport = tokio::time::timeout(Duration::from_secs(1), Transport::connect(cfg))
             .await
             .unwrap();
@@ -104,13 +104,45 @@ async fn malformed_unknown_and_oversized_frames_fail_connect_explicitly() {
 }
 
 #[tokio::test]
-async fn unexpected_eof_fails_pending_request_as_unknown() {
-    let transport = Transport::connect(config("eof")).await.unwrap();
+async fn oversized_outbound_frame_is_rejected_without_writing() {
+    let mut config = config("normal");
+    config.max_frame_bytes = 256;
+    let transport = Transport::connect(config).await.unwrap();
     let error = transport
-        .request("will-close", json!({}))
+        .request("large", json!({"payload":"x".repeat(4096)}))
         .await
         .unwrap_err();
+    assert!(error.message.contains("outbound protocol frame exceeds"));
+    assert!(!error.outcome_unknown);
+    assert_eq!(
+        transport.request("ping", json!({})).await.unwrap(),
+        json!({"ok":true})
+    );
+    transport.shutdown().await;
+}
+
+#[tokio::test]
+async fn unexpected_eof_fails_pending_request_as_unknown() {
+    let transport = Transport::connect(config("eof")).await.unwrap();
+    let (first, second) = tokio::join!(
+        transport.request("will-close", json!({})),
+        transport.request("also-pending", json!({}))
+    );
+    let error = first.unwrap_err();
+    assert!(
+        second.is_err(),
+        "fatal transport must wake all pending requests"
+    );
     assert!(error.outcome_unknown);
+    assert_eq!(transport.fatal_error(), Some(error.clone()));
+    assert_eq!(
+        transport
+            .request("must-not-send", json!({}))
+            .await
+            .unwrap_err(),
+        error
+    );
+    assert!(transport.notify("must-not-send", json!({})).await.is_err());
     transport.shutdown().await;
 }
 
@@ -121,6 +153,30 @@ async fn full_event_queue_fails_explicitly_instead_of_blocking_reader() {
     let transport = Transport::connect(cfg).await.unwrap();
     let error = transport.request("overflow", json!({})).await.unwrap_err();
     assert!(error.message.contains("overloaded"));
+    transport.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_server_request_queue_is_a_terminal_transport_failure() {
+    let mut config = config("overload-requests");
+    config.server_request_capacity = 1;
+    let transport = Transport::connect(config).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while transport.fatal_error().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        transport
+            .fatal_error()
+            .unwrap()
+            .message
+            .contains("server-request queue overloaded")
+    );
+    assert!(transport.request("must-not-send", json!({})).await.is_err());
+    assert!(transport.fatal_error().is_some());
     transport.shutdown().await;
 }
 

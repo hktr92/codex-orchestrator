@@ -15,7 +15,7 @@ cargo build --locked --bin codex-orchestrator
 ./target/debug/codex-orchestrator agent probe
 ```
 
-These commands do not start a model turn. They read `codex --version`, complete App Server `initialize`/`initialized`, require a valid paginated `model/list` response, and attempt optional `account/read` and `account/rateLimits/read` reads. `doctor` reports the compatibility status, effective policy defaults, experimental API state, and available or unavailable account/rate-limit data. `models` reports IDs and the server-declared supported reasoning efforts. An unknown CLI version is warned about; the successful non-model handshake and required model probe are not proof of turn compatibility or sandbox enforcement.
+These commands do not start a model turn. They read `codex --version`, complete App Server `initialize`/`initialized`, require a valid paginated `model/list` response, and attempt optional `account/read` and `account/rateLimits/read` reads. `doctor` reports compatibility, requested policy defaults (clearly labeled as not observed), experimental API state, and account/rate-limit availability without printing those payloads. `models` reports IDs and the server-declared supported reasoning efforts. An unknown CLI version is warned about; the successful non-model handshake and required model probe are not proof of turn compatibility or sandbox enforcement.
 
 Required for admission to the live turn: App Server handshake succeeds, model/list has a valid response, the selected model is in the discovered catalog, and the adapter confirms effective workspace-write, approval and network policy on thread start/resume. A required failure blocks the smoke. Account and rate-limit reads and `account/rateLimits/updated` telemetry are optional; unavailable or unknown values remain unavailable. Token usage is separate from subscription quota. Steer, interrupt and request-response methods are schema-supported by the audited protocol, but their live behavior remains unverified until the owner observes it. No experimental API is enabled; experimental user-input requests that arrive unexpectedly are safely cancelled and reported.
 
@@ -30,15 +30,23 @@ SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/b0-owner-smoke.XXXXXX")"
 
 The prompt is fixed and innocuous: “Please respond with the single word: ready”. The command starts a new thread, starts one turn, prints thread and turn IDs, prints observed usage events and terminal status, then exits. The live probe uses workspace-write, approval policy `never`, and network off by default. It never accepts a server request: command/file approvals are declined, user input is cancelled with a blocker report, and unknown methods receive a JSON-RPC method error. A refused action alone does not establish that the overall task could not continue.
 
+For an explicitly interactive smoke, add `--interactive` in a real terminal. The policy changes to `on-request`; the CLI displays safe request details and asks for an explicit accept, decline, or cancel. It asks for explicit values for supported user-input questions. A missing TTY, timeout, malformed question set, or unsupported request is cancelled safely. No session-wide amendments or escalation are supported. The unattended invocation above remains the default. Network remains disabled unless `--network` is explicitly added.
+
+```sh
+./target/debug/codex-orchestrator agent probe --live-turn --workspace "$SMOKE_DIR" --model '<exact-model-id-from-agent-models>' --interactive
+```
+
+Exit codes are `0` only for matching `turn/completed` status `completed` with no unresolved critical event, `2` for operational error or failed turn, `3` for an interrupted turn confirmed by matching terminal evidence, and `4` for unknown or malformed outcome. Ctrl-C sends an interrupt request and performs bounded shutdown. The request acknowledgement alone is not interruption confirmation; absent matching terminal evidence exits `4`.
+
 ## Process restart and same-thread resume
 
-After the first command exits, record its thread ID and run the same binary again against the same disposable workspace. This starts a new turn on that explicit thread; it does not resume a process or repeat the earlier turn.
+After the first command exits successfully, record its thread ID and run the same binary again against the same disposable workspace. This starts a new turn on that explicit thread; it does not resume a process or repeat the earlier turn. Do not retry a command that exited `4`; its remote outcome is unknown. Preserve the thread ID and let the owner decide whether to inspect or explicitly resume it.
 
 ```sh
 ./target/debug/codex-orchestrator agent probe --live-turn --workspace "$SMOKE_DIR" --model '<exact-model-id-from-agent-models>' --resume-thread '<recorded-thread-id>'
 ```
 
-The new process performs a fresh handshake, resumes only the supplied thread ID and prints the new turn ID. Do not substitute another thread ID. Press Ctrl-C to stop an active smoke turn. The CLI asks the adapter to interrupt, waits a bounded interval for the matching terminal event, then closes stdin and reaps the child. It prints whether the interrupt request was acknowledged and the matching terminal status, or `None` when the outcome is unknown. An interrupt acknowledgement is only a cancellation request; `turn/completed` with interrupted status is the confirmation. Missing terminal evidence is unknown, never success.
+The new process performs a fresh handshake, resumes only the supplied thread ID, checks the server-returned effective approval, sandbox/network, cwd, and writable roots, then prints the new turn ID. Unexpected or unobservable required policy blocks the turn. Do not substitute another thread ID. Press Ctrl-C to stop an active smoke turn. The CLI asks the adapter to interrupt, waits a bounded interval for the matching terminal event, then closes stdin and reaps the child. It reports whether the interrupt request was acknowledged and matching terminal status. An interrupt acknowledgement is only a cancellation request; `turn/completed` with interrupted status is the confirmation. Missing terminal evidence is unknown, never success.
 
 ## Evidence record
 
@@ -56,6 +64,7 @@ Record observed values verbatim. Redact account identifiers and do not include c
 | Actual input, cached-input, output, reasoning and total token usage, including unknown fields | Pending |
 | Rate-limit read availability and any update notification observed | Pending |
 | Effective sandbox, approval and network policy returned by the server | Pending |
+| Effective cwd and writable roots returned by the server | Pending |
 | Approval or user-input request observed and explicit conservative response | Pending |
 | Interruption request and matching terminal evidence, if exercised | Pending |
 | Process restart and same-thread resume; resumed thread and turn IDs/status | Pending |

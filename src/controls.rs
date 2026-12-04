@@ -1,12 +1,9 @@
 //! Version-aware diagnostics and explicit Codex App Server runtime controls.
 
-use crate::{
-    Transport, TransportConfig, TransportError,
-    codex::{ThreadId, TurnId},
-};
+use crate::{Transport, TransportConfig, TransportError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, process::Command, time::Duration};
+use std::{path::PathBuf, process::Command, time::Duration};
 
 pub const AUDITED_CLI_VERSION: &str = "0.173.0";
 
@@ -141,126 +138,6 @@ impl RuntimeControls {
         ))
     }
 
-    /// Server-initiated requests are never accepted implicitly. Callers must provide an explicit decision.
-    pub async fn answer(
-        &self,
-        request: crate::ServerRequest,
-        decision: RequestDecision,
-    ) -> Result<(), ControlError> {
-        let response = match request.method.as_str() {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                let decision = match decision {
-                    RequestDecision::Accept => "accept",
-                    RequestDecision::Decline => "decline",
-                    RequestDecision::Cancel => "cancel",
-                    RequestDecision::UserInput(_) => "cancel",
-                };
-                json!({"decision":decision})
-            }
-            "item/tool/requestUserInput" => match decision {
-                RequestDecision::UserInput(answers) => json!(answers),
-                RequestDecision::Cancel | RequestDecision::Decline => {
-                    self.transport
-                        .respond_server_error(request.id, -32800, "user input cancelled by client")
-                        .await?;
-                    return Ok(());
-                }
-                RequestDecision::Accept => {
-                    return Err(ControlError::Invalid(
-                        "user-input requests require explicit answer values".into(),
-                    ));
-                }
-            },
-            _ => {
-                self.transport
-                    .respond_server_error(
-                        request.id,
-                        -32601,
-                        "unsupported server request; denied by client",
-                    )
-                    .await?;
-                return Ok(());
-            }
-        };
-        self.transport
-            .respond_server_request(request.id, response)
-            .await?;
-        Ok(())
-    }
-
-    /// Safe unattended behavior: declines approvals and reports when input is required to progress.
-    pub async fn deny_unattended(
-        &self,
-        request: crate::ServerRequest,
-    ) -> Result<bool, ControlError> {
-        let blocked = request.method == "item/tool/requestUserInput"
-            || !(request.method == "item/commandExecution/requestApproval"
-                || request.method == "item/fileChange/requestApproval");
-        let decision = match request.method.as_str() {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                RequestDecision::Decline
-            }
-            _ => RequestDecision::Cancel,
-        };
-        self.answer(request, decision).await?;
-        Ok(blocked)
-    }
-
-    pub async fn steer(
-        &self,
-        thread: &ThreadId,
-        active_turn: &TurnId,
-        text: &str,
-    ) -> Result<(), ControlError> {
-        if text.trim().is_empty() {
-            return Err(ControlError::Invalid(
-                "steering input must not be empty".into(),
-            ));
-        }
-        self.transport.request("turn/steer", json!({"threadId":thread.0,"expectedTurnId":active_turn.0,"input":[{"type":"text","text":text}]})).await?;
-        Ok(())
-    }
-
-    /// This confirms only that the cancellation request was accepted, not that interruption completed.
-    pub async fn interrupt(
-        &self,
-        thread: &ThreadId,
-        active_turn: &TurnId,
-    ) -> Result<(), ControlError> {
-        self.transport
-            .request(
-                "turn/interrupt",
-                json!({"threadId":thread.0,"turnId":active_turn.0}),
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub async fn next_request(&mut self, wait: Duration) -> Option<crate::ServerRequest> {
-        tokio::time::timeout(wait, self.transport.server_requests.recv())
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// Resolve a request through a human handler without blocking the transport reader.
-    /// A missing or timed-out decision is converted to a safe cancel response.
-    pub async fn handle_interactive<F>(
-        &self,
-        request: crate::ServerRequest,
-        wait: Duration,
-        handler: F,
-    ) -> Result<bool, ControlError>
-    where
-        F: std::future::Future<Output = Option<RequestDecision>>,
-    {
-        let response = tokio::time::timeout(wait, handler).await;
-        let timed_out = response.is_err() || response.as_ref().is_ok_and(Option::is_none);
-        let decision = response.ok().flatten().unwrap_or(RequestDecision::Cancel);
-        self.answer(request, decision).await?;
-        Ok(timed_out)
-    }
-
     pub async fn next_event(&mut self, wait: Duration) -> Option<crate::Event> {
         tokio::time::timeout(wait, self.transport.events.recv())
             .await
@@ -271,24 +148,6 @@ impl RuntimeControls {
     pub async fn shutdown(self) {
         self.transport.shutdown().await;
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum RequestDecision {
-    Accept,
-    Decline,
-    Cancel,
-    UserInput(UserInputResponse),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UserInputResponse {
-    pub answers: BTreeMap<String, UserInputAnswer>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UserInputAnswer {
-    pub answers: Vec<String>,
 }
 
 pub fn installed_version(executable: &str) -> Result<String, ControlError> {

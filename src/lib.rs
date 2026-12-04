@@ -178,6 +178,7 @@ impl Transport {
                 out_rx,
                 fatal_tx.clone(),
                 pending.clone(),
+                config.max_frame_bytes,
             )),
             tokio::spawn(reader_task(
                 stdout,
@@ -240,6 +241,9 @@ impl Transport {
         params: Value,
         deadline: Duration,
     ) -> Result<Value, TransportError> {
+        if let Some(failure) = self.fatal_rx.borrow().clone() {
+            return Err(failure);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id_value = Value::from(id);
         let key = id_key(&id_value);
@@ -264,6 +268,9 @@ impl Transport {
             return Err(e);
         }
         let mut fatal = self.fatal_rx.clone();
+        if let Some(failure) = fatal.borrow().clone() {
+            return Err(failure);
+        }
         let result = timeout(deadline, async {
             tokio::select! {
             reply = reply_rx => reply.unwrap_or_else(|_| Err(error("request response channel closed; remote outcome unknown", true))),
@@ -313,41 +320,56 @@ impl Transport {
         self.stderr_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns the terminal transport cause, if the reader or writer has failed.
+    pub fn fatal_error(&self) -> Option<TransportError> {
+        self.fatal_rx.borrow().clone()
+    }
+
     async fn send_value(&self, value: Value) -> Result<(), TransportError> {
+        if let Some(failure) = self.fatal_rx.borrow().clone() {
+            return Err(failure);
+        }
+        let encoded_len = serde_json::to_vec(&value)
+            .map_err(|e| error(format!("serialize protocol message: {e}"), false))?
+            .len();
+        if encoded_len > self.config.max_frame_bytes {
+            return Err(error(
+                "outbound protocol frame exceeds configured maximum",
+                false,
+            ));
+        }
         let sender = self.outbound.lock().await.clone();
         let Some(sender) = sender else {
             return Err(error("transport is shutting down", false));
         };
         let (written_tx, written_rx) = oneshot::channel();
-        timeout(
-            self.config.request_timeout,
-            sender.send(Outbound {
-                value,
-                written: written_tx,
-            }),
-        )
-        .await
-        .map_err(|_| {
-            error(
-                "outbound queue deadline exceeded; remote outcome unknown",
-                true,
-            )
-        })?
-        .map_err(|_| {
-            self.fatal_rx
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| error("writer stopped", true))
-        })?;
-        timeout(self.config.request_timeout, written_rx)
-            .await
-            .map_err(|_| {
-                error(
-                    "protocol write deadline exceeded; remote outcome unknown",
-                    true,
-                )
-            })?
-            .unwrap_or_else(|_| Err(error("writer stopped; remote outcome unknown", true)))
+        let mut fatal = self.fatal_rx.clone();
+        if let Some(failure) = fatal.borrow().clone() {
+            return Err(failure);
+        }
+        let outbound = Outbound {
+            value,
+            written: written_tx,
+        };
+        let send_result = timeout(self.config.request_timeout, async {
+            tokio::select! {
+                result = sender.send(outbound) => result.map_err(|_| fatal.borrow().clone().unwrap_or_else(|| error("writer stopped", true))),
+                changed = fatal.changed() => {
+                    let _ = changed;
+                    Err(fatal.borrow().clone().unwrap_or_else(|| error("transport closed", true)))
+                }
+            }
+        }).await.map_err(|_| error("outbound queue deadline exceeded; remote outcome unknown", true))?;
+        send_result?;
+        timeout(self.config.request_timeout, async {
+            tokio::select! {
+                result = written_rx => result.unwrap_or_else(|_| Err(error("writer stopped; remote outcome unknown", true))),
+                changed = fatal.changed() => {
+                    let _ = changed;
+                    Err(fatal.borrow().clone().unwrap_or_else(|| error("transport closed", true)))
+                }
+            }
+        }).await.map_err(|_| error("protocol write deadline exceeded; remote outcome unknown", true))?
     }
 
     /// Close stdin, wait a bounded time, kill if needed, reap, and join routing tasks.
@@ -390,8 +412,18 @@ async fn writer_task(
     mut rx: mpsc::Receiver<Outbound>,
     fatal: watch::Sender<Option<TransportError>>,
     pending: Pending,
+    max_frame_bytes: usize,
 ) {
-    while let Some(outbound) = rx.recv().await {
+    let mut fatal_rx = fatal.subscribe();
+    loop {
+        let outbound = tokio::select! {
+            biased;
+            _ = fatal_rx.changed() => {
+                if fatal_rx.borrow().is_some() { break; }
+                continue;
+            }
+            outbound = rx.recv() => match outbound { Some(value) => value, None => break },
+        };
         let mut bytes = match serde_json::to_vec(&outbound.value) {
             Ok(value) => value,
             Err(e) => {
@@ -401,6 +433,12 @@ async fn writer_task(
                 return;
             }
         };
+        if bytes.len() > max_frame_bytes {
+            let failure = error("outbound protocol frame exceeds configured maximum", false);
+            let _ = outbound.written.send(Err(failure.clone()));
+            fail_transport(&fatal, &pending, failure).await;
+            return;
+        }
         bytes.push(b'\n');
         let write_result = match stdin.write_all(&bytes).await {
             Ok(()) => stdin.flush().await,

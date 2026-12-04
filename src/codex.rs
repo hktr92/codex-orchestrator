@@ -8,7 +8,11 @@
 use crate::{Event as WireEvent, Transport, TransportError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThreadId(pub String);
@@ -19,6 +23,24 @@ pub struct TurnId(pub String);
 pub enum ApprovalMode {
     Interactive,
     Unattended,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RequestDecision {
+    Accept,
+    Decline,
+    Cancel,
+    UserInput(UserInputResponse),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UserInputResponse {
+    pub answers: BTreeMap<String, UserInputAnswer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UserInputAnswer {
+    pub answers: Vec<String>,
 }
 
 /// Explicit minimum runtime policy. Network is disabled unless opted in by the project.
@@ -54,6 +76,62 @@ impl RuntimePolicy {
         let network = sandbox.get("networkAccess").and_then(Value::as_bool);
         if kind != Some("workspaceWrite") || network != Some(self.network_access) {
             return Err(AdapterError::PolicyConflict("effective sandbox/network policy is missing or conflicts with workspace-write policy".into()));
+        }
+        let expected = self.cwd.canonicalize().map_err(|error| {
+            AdapterError::PolicyConflict(format!("cannot canonicalize requested cwd: {error}"))
+        })?;
+        let returned_cwd = value
+            .get("cwd")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::PolicyConflict("effective cwd is missing".into()))?;
+        let returned_cwd = PathBuf::from(returned_cwd)
+            .canonicalize()
+            .map_err(|error| {
+                AdapterError::PolicyConflict(format!("cannot canonicalize effective cwd: {error}"))
+            })?;
+        if expected != returned_cwd {
+            return Err(AdapterError::PolicyConflict(format!(
+                "effective cwd {} differs from requested workspace {}",
+                returned_cwd.display(),
+                expected.display()
+            )));
+        }
+        let roots = sandbox
+            .get("writableRoots")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                AdapterError::PolicyConflict(
+                    "effective writableRoots is missing or malformed".into(),
+                )
+            })?;
+        let mut implicit = Vec::new();
+        if sandbox.get("excludeSlashTmp").and_then(Value::as_bool) != Some(true) {
+            implicit.push(PathBuf::from("/tmp"));
+        }
+        if sandbox.get("excludeTmpdirEnvVar").and_then(Value::as_bool) != Some(true)
+            && let Some(tmpdir) = std::env::var_os("TMPDIR")
+        {
+            implicit.push(PathBuf::from(tmpdir));
+        }
+        let implicit: Vec<_> = implicit
+            .into_iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect();
+        for root in roots {
+            let root = root.as_str().ok_or_else(|| {
+                AdapterError::PolicyConflict("effective writable root is not a path".into())
+            })?;
+            let root = PathBuf::from(root).canonicalize().map_err(|error| {
+                AdapterError::PolicyConflict(format!(
+                    "cannot canonicalize effective writable root: {error}"
+                ))
+            })?;
+            if root != expected && !implicit.contains(&root) {
+                return Err(AdapterError::PolicyConflict(format!(
+                    "unexpected writable root {}",
+                    root.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -163,6 +241,10 @@ pub struct CodexAdapter {
     policy: RuntimePolicy,
     thread: Option<ThreadId>,
     active_turn: Option<TurnId>,
+    uncertain: bool,
+    unresolved_protocol: bool,
+    answered_requests: HashSet<String>,
+    pending_server_requests: HashSet<String>,
     effective_policy: Option<Value>,
 }
 
@@ -179,6 +261,10 @@ impl CodexAdapter {
             policy,
             thread: None,
             active_turn: None,
+            uncertain: false,
+            unresolved_protocol: false,
+            answered_requests: HashSet::new(),
+            pending_server_requests: HashSet::new(),
             effective_policy: None,
         })
     }
@@ -193,7 +279,7 @@ impl CodexAdapter {
     }
 
     pub async fn start_thread(&mut self) -> Result<ThreadId, AdapterError> {
-        if self.thread.is_some() {
+        if self.thread.is_some() || self.uncertain {
             return Err(AdapterError::Malformed(
                 "adapter already owns a thread".into(),
             ));
@@ -205,31 +291,75 @@ impl CodexAdapter {
             "approvalPolicy":self.policy.approval(),
             "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
         });
-        let result = self.transport.request("thread/start", params).await?;
-        self.policy.verify(&result)?;
+        let result = match self.transport.request("thread/start", params).await {
+            Ok(result) => result,
+            Err(error) if error.outcome_unknown => {
+                self.uncertain = true;
+                return Err(AdapterError::UnknownOutcome(format!(
+                    "thread/start outcome unknown; do not retry on this adapter: {error}"
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = self.policy.verify(&result) {
+            self.uncertain = true;
+            return Err(error);
+        }
         self.effective_policy = Some(json!({
             "approvalPolicy":result.get("approvalPolicy"),
             "sandbox":result.get("sandbox")
         }));
-        let id = string_at(&result, &["thread", "id"])?;
+        let id = match string_at(&result, &["thread", "id"]) {
+            Ok(id) => id,
+            Err(error) => {
+                self.uncertain = true;
+                return Err(error);
+            }
+        };
         let id = ThreadId(id);
         self.thread = Some(id.clone());
         Ok(id)
     }
 
     pub async fn resume_thread(&mut self, thread_id: ThreadId) -> Result<(), AdapterError> {
-        let result = self.transport.request("thread/resume", json!({
+        if self.thread.is_some() || self.uncertain || self.active_turn.is_some() {
+            return Err(AdapterError::Malformed(
+                "adapter already owns a thread or uncertain session".into(),
+            ));
+        }
+        let result = match self.transport.request("thread/resume", json!({
             "threadId":thread_id.0, "cwd":self.policy.cwd, "model":self.policy.model,
             "sandbox":"workspace-write", "approvalPolicy":self.policy.approval(),
             "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
-        })).await?;
-        self.policy.verify(&result)?;
+        })).await {
+            Ok(result) => result,
+            Err(error) if error.outcome_unknown => {
+                self.thread = Some(thread_id.clone());
+                self.uncertain = true;
+                return Err(AdapterError::UnknownOutcome(format!("thread/resume outcome unknown for {}: {error}", thread_id.0)));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = self.policy.verify(&result) {
+            self.thread = Some(thread_id);
+            self.uncertain = true;
+            return Err(error);
+        }
         self.effective_policy = Some(json!({
             "approvalPolicy":result.get("approvalPolicy"),
             "sandbox":result.get("sandbox")
         }));
-        let actual = string_at(&result, &["thread", "id"])?;
+        let actual = match string_at(&result, &["thread", "id"]) {
+            Ok(actual) => actual,
+            Err(error) => {
+                self.thread = Some(thread_id.clone());
+                self.uncertain = true;
+                return Err(error);
+            }
+        };
         if actual != thread_id.0 {
+            self.thread = Some(thread_id.clone());
+            self.uncertain = true;
             return Err(AdapterError::IdentityMismatch {
                 expected: thread_id.0,
                 actual,
@@ -263,6 +393,11 @@ impl CodexAdapter {
         effort: Option<&str>,
         output_schema: Option<Value>,
     ) -> Result<TurnId, AdapterError> {
+        if self.uncertain {
+            return Err(AdapterError::UnknownOutcome(
+                "adapter session outcome is uncertain; a new turn is prohibited".into(),
+            ));
+        }
         let thread_id = self.thread.as_ref().ok_or_else(|| {
             AdapterError::Malformed("thread identity required before turn/start".into())
         })?;
@@ -280,6 +415,7 @@ impl CodexAdapter {
         let result = match self.transport.request("turn/start", params).await {
             Ok(value) => value,
             Err(error) if error.outcome_unknown => {
+                self.uncertain = true;
                 return Err(AdapterError::UnknownOutcome(format!(
                     "turn/start outcome unknown; thread {} retained; do not retry automatically: {error}",
                     thread_id.0
@@ -287,14 +423,27 @@ impl CodexAdapter {
             }
             Err(error) => return Err(error.into()),
         };
-        let turn = result
-            .get("turn")
-            .ok_or_else(|| AdapterError::Malformed("turn/start response omitted turn".into()))?;
+        let turn = result.get("turn").ok_or_else(|| {
+            self.uncertain = true;
+            AdapterError::UnknownOutcome(
+                "turn/start response omitted turn; outcome is uncertain".into(),
+            )
+        })?;
+        if turn.get("status").and_then(Value::as_str) != Some("inProgress") {
+            self.uncertain = true;
+            return Err(AdapterError::UnknownOutcome(
+                "turn/start response has missing or non-active status; remote outcome is uncertain"
+                    .into(),
+            ));
+        }
         let id = TurnId(
             turn.get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    AdapterError::Malformed("turn/start response omitted turn id".into())
+                    self.uncertain = true;
+                    AdapterError::UnknownOutcome(
+                        "turn/start response omitted turn id; outcome is uncertain".into(),
+                    )
                 })?
                 .to_owned(),
         );
@@ -349,40 +498,150 @@ impl CodexAdapter {
     /// Receive notifications and server requests without blocking response correlation.
     pub async fn next_event(&mut self) -> Result<Option<RuntimeEvent>, AdapterError> {
         tokio::select! {
+            biased;
             event = self.transport.events.recv() => match event {
                 Some(event) => self.map_event(event).map(Some),
-                None => Ok(None),
+                None => {
+                    if let Ok(request) = self.transport.server_requests.try_recv() {
+                        self.remember_request(&request)?;
+                        return Ok(Some(RuntimeEvent::ServerRequest(request)));
+                    }
+                    if let Some(error) = self.transport.fatal_error() {
+                        self.uncertain = true;
+                        Err(AdapterError::UnknownOutcome(format!("event stream closed: {error}")))
+                    } else { Ok(None) }
+                },
             },
-            request = self.transport.server_requests.recv() => Ok(request.map(RuntimeEvent::ServerRequest)),
+            request = self.transport.server_requests.recv() => match request {
+                Some(request) => {
+                    self.remember_request(&request)?;
+                    Ok(Some(RuntimeEvent::ServerRequest(request)))
+                },
+                None => {
+                    if let Ok(event) = self.transport.events.try_recv() {
+                        return self.map_event(event).map(Some);
+                    }
+                    if let Some(error) = self.transport.fatal_error() {
+                        self.uncertain = true;
+                        Err(AdapterError::UnknownOutcome(format!("server-request stream closed: {error}")))
+                    } else { Ok(None) }
+                },
+            },
         }
+    }
+
+    fn remember_request(&mut self, request: &crate::ServerRequest) -> Result<(), AdapterError> {
+        let key = request.id.to_string();
+        if self.pending_server_requests.len() >= 128
+            || self.answered_requests.len() >= 4096
+            || self.answered_requests.contains(&key)
+            || !self.pending_server_requests.insert(key)
+        {
+            self.uncertain = true;
+            return Err(AdapterError::UnknownOutcome("server request identity was reused or bounded request tracking capacity was exceeded".into()));
+        }
+        Ok(())
     }
 
     /// Answer only a supported request with an explicit caller decision; unsupported methods fail closed.
     pub async fn answer_server_request(
-        &self,
+        &mut self,
         request: crate::ServerRequest,
-        decision: crate::controls::RequestDecision,
+        decision: RequestDecision,
     ) -> Result<(), AdapterError> {
+        let key = request.id.to_string();
+        if !self.pending_server_requests.contains(&key) || self.answered_requests.contains(&key) {
+            return Err(AdapterError::Malformed(
+                "server request is fabricated, stale, or already answered".into(),
+            ));
+        }
+        let is_supported = matches!(
+            request.method.as_str(),
+            "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/tool/requestUserInput"
+        );
+        if is_supported {
+            let actual_thread = request.params.get("threadId").and_then(Value::as_str);
+            let actual_turn = request.params.get("turnId").and_then(Value::as_str);
+            let expected_thread = self.thread.as_ref().map(|value| value.0.as_str());
+            let expected_turn = self.active_turn.as_ref().map(|value| value.0.as_str());
+            if actual_thread != expected_thread
+                || actual_turn != expected_turn
+                || expected_thread.is_none()
+                || expected_turn.is_none()
+            {
+                let expected = format!("thread={expected_thread:?}, turn={expected_turn:?}");
+                let actual = format!("thread={actual_thread:?}, turn={actual_turn:?}");
+                self.transport
+                    .respond_server_error(
+                        request.id,
+                        -32600,
+                        "server request identity mismatch or no active turn",
+                    )
+                    .await?;
+                self.pending_server_requests.remove(&key);
+                self.answered_requests.insert(key);
+                return Err(AdapterError::IdentityMismatch { expected, actual });
+            }
+        }
+        let decision = if self.policy.mode == ApprovalMode::Unattended {
+            match request.method.as_str() {
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    RequestDecision::Decline
+                }
+                _ => RequestDecision::Cancel,
+            }
+        } else {
+            decision
+        };
         let response = match request.method.as_str() {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let decision = match decision {
-                    crate::controls::RequestDecision::Accept => "accept",
-                    crate::controls::RequestDecision::Decline => "decline",
-                    crate::controls::RequestDecision::Cancel => "cancel",
-                    crate::controls::RequestDecision::UserInput(_) => "cancel",
+                    RequestDecision::Accept => "accept",
+                    RequestDecision::Decline => "decline",
+                    RequestDecision::Cancel => "cancel",
+                    RequestDecision::UserInput(_) => "cancel",
                 };
                 json!({"decision":decision})
             }
             "item/tool/requestUserInput" => match decision {
-                crate::controls::RequestDecision::UserInput(answers) => json!(answers),
-                crate::controls::RequestDecision::Cancel
-                | crate::controls::RequestDecision::Decline => {
+                RequestDecision::UserInput(answers) => {
+                    let questions = request
+                        .params
+                        .get("questions")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            AdapterError::Malformed("user input request omitted questions".into())
+                        })?;
+                    let expected: HashSet<_> = questions
+                        .iter()
+                        .filter_map(|question| question.get("id").and_then(Value::as_str))
+                        .collect();
+                    let supplied: HashSet<_> = answers.answers.keys().map(String::as_str).collect();
+                    if expected.is_empty()
+                        || expected != supplied
+                        || answers
+                            .answers
+                            .values()
+                            .any(|answer| answer.answers.is_empty())
+                    {
+                        return Err(AdapterError::Malformed(
+                            "user input answers must cover exactly the requested question IDs"
+                                .into(),
+                        ));
+                    }
+                    json!(answers)
+                }
+                RequestDecision::Cancel | RequestDecision::Decline => {
                     self.transport
                         .respond_server_error(request.id, -32800, "user input cancelled by client")
                         .await?;
+                    self.pending_server_requests.remove(&key);
+                    self.answered_requests.insert(key);
                     return Ok(());
                 }
-                crate::controls::RequestDecision::Accept => {
+                RequestDecision::Accept => {
                     return Err(AdapterError::Malformed(
                         "user input requires explicit answers".into(),
                     ));
@@ -396,12 +655,16 @@ impl CodexAdapter {
                         "unsupported server request; denied by client",
                     )
                     .await?;
+                self.pending_server_requests.remove(&key);
+                self.answered_requests.insert(key);
                 return Ok(());
             }
         };
         self.transport
             .respond_server_request(request.id, response)
             .await?;
+        self.pending_server_requests.remove(&key);
+        self.answered_requests.insert(key);
         Ok(())
     }
 
@@ -410,6 +673,7 @@ impl CodexAdapter {
         let thread = p
             .get("threadId")
             .and_then(Value::as_str)
+            .or_else(|| p.pointer("/thread/id").and_then(Value::as_str))
             .map(|s| ThreadId(s.to_owned()));
         let turn = p
             .get("turnId")
@@ -448,14 +712,47 @@ impl CodexAdapter {
                 })
             }
             "turn/completed" => {
-                let turn_value = p
-                    .get("turn")
-                    .ok_or_else(|| AdapterError::Malformed("turn/completed missing turn".into()))?;
+                let expected_thread = self.thread.as_ref().ok_or_else(|| {
+                    AdapterError::Malformed(
+                        "terminal event received before thread ownership".into(),
+                    )
+                })?;
+                let actual_thread = thread.as_ref().ok_or_else(|| {
+                    AdapterError::UnknownOutcome(
+                        "turn/completed omitted threadId; active turn remains unresolved".into(),
+                    )
+                })?;
+                if expected_thread != actual_thread {
+                    return Err(AdapterError::IdentityMismatch {
+                        expected: expected_thread.0.clone(),
+                        actual: actual_thread.0.clone(),
+                    });
+                }
+                let expected_turn = self.active_turn.as_ref().ok_or_else(|| {
+                    AdapterError::UnknownOutcome(
+                        "stale or duplicate turn/completed received without an active turn".into(),
+                    )
+                })?;
+                let turn_value = p.get("turn").ok_or_else(|| {
+                    AdapterError::UnknownOutcome(
+                        "turn/completed missing turn; active turn remains unresolved".into(),
+                    )
+                })?;
                 let id = turn_value
                     .get("id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| AdapterError::Malformed("turn/completed missing id".into()))?
+                    .ok_or_else(|| {
+                        AdapterError::UnknownOutcome(
+                            "turn/completed missing id; active turn remains unresolved".into(),
+                        )
+                    })?
                     .to_owned();
+                if id != expected_turn.0 {
+                    return Err(AdapterError::IdentityMismatch {
+                        expected: expected_turn.0.clone(),
+                        actual: id,
+                    });
+                }
                 let status = match turn_value
                     .get("status")
                     .and_then(Value::as_str)
@@ -464,10 +761,14 @@ impl CodexAdapter {
                     "completed" => TurnStatus::Completed,
                     "failed" => TurnStatus::Failed,
                     "interrupted" => TurnStatus::Interrupted,
-                    "inProgress" => TurnStatus::InProgress,
-                    other => TurnStatus::Unknown(other.to_owned()),
+                    other => {
+                        return Err(AdapterError::UnknownOutcome(format!(
+                            "turn/completed has invalid terminal status {other:?}; active turn remains unresolved"
+                        )));
+                    }
                 };
                 self.active_turn = None;
+                self.uncertain = self.unresolved_protocol;
                 Ok(RuntimeEvent::Completed(TurnResult {
                     id: TurnId(id),
                     status,
@@ -489,6 +790,33 @@ impl CodexAdapter {
                     raw: p.clone(),
                 })
             }
+            "thread/started" | "turn/started" | "item/started" | "item/completed" => {
+                if thread.is_none() {
+                    return Err(AdapterError::Malformed(format!(
+                        "{} notification omitted thread identity",
+                        event.method
+                    )));
+                }
+                if event.method != "thread/started" && turn.is_none() {
+                    return Err(AdapterError::Malformed(format!(
+                        "{} notification omitted turn identity",
+                        event.method
+                    )));
+                }
+                if event.method == "turn/started"
+                    && p.pointer("/turn/status").and_then(Value::as_str) != Some("inProgress")
+                {
+                    return Err(AdapterError::Malformed(
+                        "turn/started has missing or invalid status".into(),
+                    ));
+                }
+                Ok(RuntimeEvent::Metadata {
+                    method: event.method,
+                    thread_id: thread,
+                    turn_id: turn,
+                    raw: p.clone(),
+                })
+            }
             "error" | "turn/error" => Ok(RuntimeEvent::Error {
                 thread_id: thread,
                 turn_id: turn,
@@ -499,6 +827,8 @@ impl CodexAdapter {
                     || method.starts_with("turn/")
                     || method.starts_with("item/") =>
             {
+                self.unresolved_protocol = true;
+                self.uncertain = true;
                 Ok(RuntimeEvent::UnknownCritical {
                     method: event.method,
                     raw: p.clone(),
@@ -543,13 +873,12 @@ impl CodexAdapter {
                             .pointer("/turn/status")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        return Some(match status {
-                            "completed" => TurnStatus::Completed,
-                            "failed" => TurnStatus::Failed,
-                            "interrupted" => TurnStatus::Interrupted,
-                            "inProgress" => TurnStatus::InProgress,
-                            other => TurnStatus::Unknown(other.to_owned()),
-                        });
+                        return match status {
+                            "completed" => Some(TurnStatus::Completed),
+                            "failed" => Some(TurnStatus::Failed),
+                            "interrupted" => Some(TurnStatus::Interrupted),
+                            _ => None,
+                        };
                     }
                 }
                 None

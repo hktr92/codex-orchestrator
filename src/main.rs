@@ -1,14 +1,34 @@
 use codex_orchestrator::{
-    codex::{ApprovalMode, CodexAdapter, RuntimeEvent, RuntimePolicy, ThreadId},
+    codex::{
+        ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy, ThreadId,
+        UserInputAnswer, UserInputResponse,
+    },
     controls,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    future::Future,
+    io::{self, IsTerminal, Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
+
+#[derive(Debug)]
+struct ExitSignal(i32, String);
+impl std::fmt::Display for ExitSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for ExitSignal {}
 
 #[tokio::main]
 async fn main() {
     if let Err(error) = run(std::env::args().skip(1).collect()).await {
         eprintln!("agent: {error}");
-        std::process::exit(2);
+        let code = error
+            .downcast_ref::<ExitSignal>()
+            .map_or(2, |signal| signal.0);
+        std::process::exit(code);
     }
 }
 
@@ -23,7 +43,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let command = args.get(1).map(String::as_str).unwrap_or("help");
     if command == "help" || command == "--help" {
         println!(
-            "codex-orchestrator {}\nagent doctor|models|probe [--live-turn --workspace DIR --model MODEL [--resume-thread ID] [--network]]",
+            "codex-orchestrator {}\nagent doctor|models|probe [--live-turn --workspace DIR --model MODEL [--resume-thread ID] [--network] [--interactive]]\nexit codes: 0 completed, 2 failed/operational error, 3 confirmed interrupted, 4 unknown outcome",
             codex_orchestrator::VERSION
         );
         return Ok(());
@@ -45,38 +65,27 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             if command == "doctor" {
                 println!("compatibility: {}", serde_json::to_string(&compatibility)?);
                 println!(
-                    "effective interactive policy: sandbox=workspace-write approvals=on-request network=off (explicit opt-in only)"
+                    "requested interactive defaults: sandbox=workspace-write approvals=on-request network=off (not observed by doctor)"
                 );
                 println!(
-                    "effective unattended policy: sandbox=workspace-write approvals=never network=off (explicit opt-in only)"
+                    "requested unattended defaults: sandbox=workspace-write approvals=never network=off (not observed by doctor)"
                 );
                 println!("experimental API: disabled");
                 println!(
                     "rate limits: {}",
-                    capabilities
-                        .rate_limits
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?
-                        .unwrap_or_else(|| format!(
-                            "unavailable ({})",
-                            capabilities
-                                .rate_limit_reason
-                                .as_deref()
-                                .unwrap_or("unknown")
-                        ))
+                    if capabilities.rate_limits.is_some() {
+                        "available (payload suppressed)"
+                    } else {
+                        "unavailable"
+                    }
                 );
                 println!(
                     "account: {}",
-                    capabilities
-                        .account
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?
-                        .unwrap_or_else(|| format!(
-                            "unavailable ({})",
-                            capabilities.account_reason.as_deref().unwrap_or("unknown")
-                        ))
+                    if capabilities.account.is_some() {
+                        "available (payload suppressed)"
+                    } else {
+                        "unavailable"
+                    }
                 );
             } else {
                 println!("{}", serde_json::to_string_pretty(&capabilities.models)?);
@@ -143,8 +152,13 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 "pre-turn compatibility probe: {}",
                 serde_json::to_string(&compatibility)?
             );
+            let interactive = args.iter().any(|a| a == "--interactive");
             let policy = RuntimePolicy {
-                mode: ApprovalMode::Unattended,
+                mode: if interactive {
+                    ApprovalMode::Interactive
+                } else {
+                    ApprovalMode::Unattended
+                },
                 network_access: args.iter().any(|a| a == "--network"),
                 cwd: workspace.clone(),
                 model,
@@ -152,18 +166,51 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let mut config = controls::default_config(&executable, workspace);
             config.request_timeout = Duration::from_secs(60);
             let mut adapter = CodexAdapter::connect(config, policy.clone()).await?;
-            if let Some(thread) = value("--resume-thread") {
-                adapter.resume_thread(ThreadId(thread)).await?;
+            let session = if let Some(thread) = value("--resume-thread") {
+                adapter.resume_thread(ThreadId(thread)).await.map(|_| ())
             } else {
-                adapter.start_thread().await?;
+                adapter.start_thread().await.map(|_| ())
+            };
+            if let Err(error) = session {
+                let code = if matches!(
+                    &error,
+                    codex_orchestrator::codex::AdapterError::UnknownOutcome(_)
+                ) {
+                    4
+                } else {
+                    2
+                };
+                let shutdown = adapter.shutdown().await;
+                return Err(Box::new(ExitSignal(
+                    code,
+                    format!("session start failed: {error}; shutdown evidence: {shutdown:?}"),
+                )));
             }
             let thread = adapter
                 .thread_id()
                 .cloned()
                 .ok_or("thread identity unavailable")?;
-            let turn = adapter
+            let turn = match adapter
                 .start_turn("Please respond with the single word: ready", None, None)
-                .await?;
+                .await
+            {
+                Ok(turn) => turn,
+                Err(error) => {
+                    let code = if matches!(
+                        &error,
+                        codex_orchestrator::codex::AdapterError::UnknownOutcome(_)
+                    ) {
+                        4
+                    } else {
+                        2
+                    };
+                    let shutdown = adapter.shutdown().await;
+                    return Err(Box::new(ExitSignal(
+                        code,
+                        format!("turn start failed: {error}; shutdown evidence: {shutdown:?}"),
+                    )));
+                }
+            };
             println!("thread_id: {}\nturn_id: {}", thread.0, turn.0);
             println!(
                 "effective policy returned by server: {}",
@@ -173,17 +220,17 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("effective policy unavailable")?
                 )?
             );
+            let mut unresolved_critical = false;
             let terminal = loop {
                 tokio::select! {
                     signal = tokio::signal::ctrl_c() => {
                         signal?;
                         let outcome = adapter.shutdown().await;
-                        println!(
-                            "shutdown: interrupt_request_accepted={} terminal_status={:?}",
-                            outcome.interrupt_request_accepted,
-                            outcome.terminal_status
-                        );
-                        return Ok(());
+                        eprintln!("shutdown: interrupt_request_accepted={} terminal_status={:?}", outcome.interrupt_request_accepted, outcome.terminal_status);
+                        if outcome.terminal_status == Some(codex_orchestrator::codex::TurnStatus::Interrupted) {
+                            return Err(Box::new(ExitSignal(3, "turn interrupted; matching terminal event confirmed".into())));
+                        }
+                        return Err(Box::new(ExitSignal(4, "interrupt requested but terminal outcome is unknown".into())));
                     }
                     event = tokio::time::timeout(Duration::from_secs(180), adapter.next_event()) => {
                         match event {
@@ -192,16 +239,11 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 println!("usage: thread={} turn={} {}", thread_id.0, turn_id.0, serde_json::to_string(&usage)?);
                             }
                             Ok(Ok(Some(RuntimeEvent::ServerRequest(request)))) => {
-                                eprintln!("unattended request denied: {} params={}", request.method, serde_json::to_string(&request.params)?);
-                                let decision = match request.method.as_str() {
-                                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => codex_orchestrator::controls::RequestDecision::Decline,
-                                    "item/tool/requestUserInput" => {
-                                        eprintln!("BLOCKED: live smoke requires human input; request cancelled");
-                                        codex_orchestrator::controls::RequestDecision::Cancel
-                                    }
-                                    _ => {
-                                        eprintln!("BLOCKED: unsupported server request; task progress is unknown");
-                                        codex_orchestrator::controls::RequestDecision::Cancel
+                                let decision = if interactive { interactive_decision(&request).await } else {
+                                    eprintln!("unattended request denied: method={} item_id={}", request.method, request.params.get("itemId").and_then(serde_json::Value::as_str).unwrap_or("unknown"));
+                                    match request.method.as_str() {
+                                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => RequestDecision::Decline,
+                                        _ => RequestDecision::Cancel,
                                     }
                                 };
                                 adapter.answer_server_request(request, decision).await?;
@@ -209,20 +251,25 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                             Ok(Ok(Some(RuntimeEvent::UnknownAdditive { method, raw })))
                                 if method == "account/rateLimits/updated" =>
                             {
-                                println!("rate-limit update: {}", serde_json::to_string(&raw)?);
+                                let _ = raw;
+                                println!("rate-limit update observed (payload suppressed)");
                             }
                             Ok(Ok(Some(RuntimeEvent::UnknownCritical { method, .. }))) => {
                                 eprintln!("unsupported critical event: {method}");
+                                unresolved_critical = true;
                             }
                             Ok(Ok(Some(_))) => {}
                             Ok(Ok(None)) => {
                                 let outcome = adapter.shutdown().await;
                                 return Err(format!("connection ended before authoritative terminal result; shutdown evidence: {outcome:?}").into());
                             }
-                            Ok(Err(error)) => return Err(error.into()),
+                            Ok(Err(error)) => {
+                                let outcome = adapter.shutdown().await;
+                                return Err(Box::new(ExitSignal(4, format!("runtime event could not establish a safe terminal outcome: {error}; shutdown evidence: {outcome:?}"))));
+                            }
                             Err(_) => {
                                 let outcome = adapter.shutdown().await;
-                                return Err(format!("live turn timed out; remote status unknown; shutdown evidence: {outcome:?}").into());
+                                return Err(Box::new(ExitSignal(4, format!("live turn timed out; remote status unknown; shutdown evidence: {outcome:?}"))));
                             }
                         }
                     }
@@ -230,8 +277,220 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("terminal status: {:?}", terminal.status);
             adapter.shutdown().await;
+            if unresolved_critical {
+                return Err(Box::new(ExitSignal(
+                    4,
+                    "turn ended with unresolved critical protocol events".into(),
+                )));
+            }
+            match terminal.status {
+                codex_orchestrator::codex::TurnStatus::Completed => {}
+                codex_orchestrator::codex::TurnStatus::Interrupted => {
+                    return Err(Box::new(ExitSignal(3, "turn was interrupted".into())));
+                }
+                codex_orchestrator::codex::TurnStatus::Failed => {
+                    return Err(Box::new(ExitSignal(2, "turn failed".into())));
+                }
+                other => {
+                    return Err(Box::new(ExitSignal(
+                        4,
+                        format!("turn outcome is not successful: {other:?}"),
+                    )));
+                }
+            }
         }
         _ => return Err("expected doctor, models or probe".into()),
     }
     Ok(())
+}
+
+async fn interactive_decision(request: &codex_orchestrator::ServerRequest) -> RequestDecision {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!("interactive request cancelled: a terminal is unavailable");
+        return RequestDecision::Cancel;
+    }
+    match request.method.as_str() {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            eprintln!(
+                "approval request: method={} item_id={}",
+                request.method,
+                request
+                    .params
+                    .get("itemId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+            );
+            if let Some(command) = request
+                .params
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+            {
+                eprintln!("command: {command}");
+            }
+            if let Some(cwd) = request
+                .params
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+            {
+                eprintln!("working directory: {cwd}");
+            }
+            match prompt_line("Accept this request? [y]es/[n]o/[c]ancel: ")
+                .await
+                .as_deref()
+            {
+                Some("y" | "yes") => RequestDecision::Accept,
+                Some("n" | "no") => RequestDecision::Decline,
+                _ => RequestDecision::Cancel,
+            }
+        }
+        "item/tool/requestUserInput" => {
+            let Some(questions) = request
+                .params
+                .get("questions")
+                .and_then(serde_json::Value::as_array)
+            else {
+                return RequestDecision::Cancel;
+            };
+            let mut answers = std::collections::BTreeMap::new();
+            for question in questions {
+                let Some(id) = question.get("id").and_then(serde_json::Value::as_str) else {
+                    return RequestDecision::Cancel;
+                };
+                eprintln!(
+                    "{}: {}",
+                    question
+                        .get("header")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(id),
+                    question
+                        .get("question")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                );
+                if let Some(options) = question
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for option in options {
+                        if let Some(label) = option.get("label").and_then(serde_json::Value::as_str)
+                        {
+                            eprintln!("  {label}");
+                        }
+                    }
+                }
+                let Some(answer) = prompt_line("Answer (empty cancels): ")
+                    .await
+                    .filter(|answer| !answer.trim().is_empty())
+                else {
+                    return RequestDecision::Cancel;
+                };
+                answers.insert(
+                    id.to_owned(),
+                    UserInputAnswer {
+                        answers: vec![answer],
+                    },
+                );
+            }
+            RequestDecision::UserInput(UserInputResponse { answers })
+        }
+        _ => {
+            eprintln!("unsupported server request cancelled: {}", request.method);
+            RequestDecision::Cancel
+        }
+    }
+}
+
+async fn prompt_line(prompt: &'static str) -> Option<String> {
+    wait_for_input(Duration::from_secs(60), async move {
+        tokio::task::spawn_blocking(move || prompt_line_bounded(prompt))
+            .await
+            .ok()?
+    })
+    .await
+}
+
+async fn wait_for_input<F>(wait: Duration, input: F) -> Option<String>
+where
+    F: Future<Output = Option<String>>,
+{
+    tokio::time::timeout(wait, input).await.ok().flatten()
+}
+
+#[cfg(unix)]
+fn prompt_line_bounded(prompt: &str) -> Option<String> {
+    use std::{
+        os::fd::AsRawFd,
+        os::raw::{c_int, c_short},
+        time::Instant,
+    };
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    }
+    const POLLIN: c_short = 1;
+
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut line = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = remaining.as_millis().clamp(1, 1000) as c_int;
+        let mut descriptor = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // poll only waits for input readiness; reading happens only after the descriptor is ready.
+        let ready = unsafe { poll(&mut descriptor, 1, millis) };
+        if ready < 0 {
+            return None;
+        }
+        if ready == 0 {
+            continue;
+        }
+        let mut byte = [0u8; 1];
+        if io::stdin().read_exact(&mut byte).is_err() {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] != b'\r' {
+            line.push(byte[0]);
+        }
+        if line.len() > 64 * 1024 {
+            return None;
+        }
+    }
+    String::from_utf8(line)
+        .ok()
+        .map(|line| line.trim().to_owned())
+}
+
+#[cfg(not(unix))]
+fn prompt_line_bounded(_prompt: &str) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_input;
+    use std::{future, time::Duration};
+
+    #[tokio::test]
+    async fn timed_out_interactive_input_resolves_to_cancel() {
+        let answer = wait_for_input(Duration::from_millis(5), future::pending()).await;
+        assert_eq!(answer, None);
+    }
 }

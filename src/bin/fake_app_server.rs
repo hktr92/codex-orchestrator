@@ -7,8 +7,13 @@ fn emit(value: Value) {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("codex-cli 0.173.0");
+        return;
+    }
     let mode = std::env::args()
         .find_map(|arg| arg.strip_prefix("--mode=").map(str::to_owned))
+        .or_else(|| std::env::var("FAKE_APP_SERVER_MODE").ok())
         .unwrap_or_default();
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -25,17 +30,41 @@ fn main() {
             continue;
         }
         let Some(method) = message.get("method").and_then(Value::as_str) else {
+            if matches!(mode.as_str(), "cli-requests" | "cli-input") && message.get("id").is_some()
+            {
+                emit(
+                    json!({"method":"turn/completed","params":{"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}}}),
+                );
+            }
             if message.get("id").is_some() && mode == "server-request" {
                 break;
             }
             if mode == "requests" && message.get("id").is_some() {
                 emit(json!({"method":"fixture/decision-observed","params":{"response":message}}));
             }
+            if mode == "adapter-requests" && message.get("id").is_some() {
+                emit(json!({"method":"fixture/decision-observed","params":{"response":message}}));
+                match message["id"].as_str() {
+                    Some("cmd-1") => emit(
+                        json!({"id":"input-1","method":"item/tool/requestUserInput","params":{"itemId":"item-2","threadId":"thr_fixture","turnId":"turn_fixture","questions":[{"id":"q1","header":"Choice","question":"Choose","options":[{"label":"A","description":"A"}]}]}}),
+                    ),
+                    Some("input-1") => emit(
+                        json!({"id":"wrong-1","method":"item/fileChange/requestApproval","params":{"itemId":"item-3","threadId":"thr_wrong","turnId":"turn_fixture"}}),
+                    ),
+                    Some("wrong-1") => emit(
+                        json!({"id":"unknown-1","method":"fixture/unknownRequest","params":{"threadId":"thr_fixture","turnId":"turn_fixture"}}),
+                    ),
+                    _ => {}
+                }
+            }
             continue;
         };
         if method == "initialized" {
             if mode == "server-request" {
                 emit(json!({"id":"approval-pending","method":"fixture/approval","params":{}}));
+            } else if mode == "overload-requests" {
+                emit(json!({"id":"request-1","method":"fixture/request","params":{}}));
+                emit(json!({"id":"request-2","method":"fixture/request","params":{}}));
             } else if mode == "requests" {
                 emit(
                     json!({"id":"command-1","method":"item/commandExecution/requestApproval","params":{"itemId":"item-c","command":"echo safe","cwd":"/tmp","threadId":"thr_fixture","turnId":"turn_fixture","startedAtMs":1}}),
@@ -53,6 +82,53 @@ fn main() {
                 emit(
                     json!({"method":"account/rateLimits/updated","params":{"ordinaryUsageAllowed":true,"rateLimits":null}}),
                 );
+            }
+            continue;
+        }
+        if mode.starts_with("cli-") {
+            let id = message["id"].clone();
+            match method {
+                "model/list" => emit(
+                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[]}]}}),
+                ),
+                "account/read" | "account/rateLimits/read" => {
+                    emit(json!({"id":id,"error":{"code":-32601,"message":"unavailable"}}))
+                }
+                "thread/start" => emit(
+                    json!({"id":id,"result":{"thread":{"id":"thr_cli"},"cwd":message["params"]["cwd"],"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
+                ),
+                "turn/start" => {
+                    emit(
+                        json!({"id":id,"result":{"turn":{"id":"turn_cli","status":"inProgress","items":[]}}}),
+                    );
+                    if matches!(mode.as_str(), "cli-requests" | "cli-input") {
+                        if mode == "cli-input" {
+                            emit(
+                                json!({"id":"server-input","method":"item/tool/requestUserInput","params":{"itemId":"input-item","isBlocking":true,"questions":[{"id":"q1","header":"Answer","question":"Provide input","options":[]}],"threadId":"thr_cli","turnId":"turn_cli"}}),
+                            );
+                        } else {
+                            emit(
+                                json!({"id":"server-approval","method":"item/commandExecution/requestApproval","params":{"itemId":"safe-item","command":"echo safe","threadId":"thr_cli","turnId":"turn_cli"}}),
+                            );
+                        }
+                        continue;
+                    }
+                    let mut params = json!({"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}});
+                    if mode == "cli-interrupted" {
+                        params["turn"]["status"] = json!("interrupted");
+                    }
+                    if mode == "cli-failed" {
+                        params["turn"]["status"] = json!("failed");
+                    }
+                    if mode == "cli-unknown" {
+                        params.as_object_mut().unwrap().remove("threadId");
+                    }
+                    if mode == "cli-invalid" {
+                        params["turn"]["status"] = json!("inProgress");
+                    }
+                    emit(json!({"method":"turn/completed","params":params}));
+                }
+                _ => emit(json!({"id":id,"result":{}})),
             }
             continue;
         }
@@ -81,7 +157,7 @@ fn main() {
             let id = message["id"].clone();
             match method {
                 "thread/start" => emit(
-                    json!({"id":id,"result":{"thread":{"id":"thr_fixture"},"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":false}}}),
+                    json!({"id":id,"result":{"thread":{"id":"thr_fixture"},"cwd":message["params"]["cwd"],"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
                 ),
                 "turn/start" => emit(
                     json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
@@ -116,27 +192,55 @@ fn main() {
                     };
                     let approval = if mode == "adapter-policy-mismatch" {
                         json!("never")
+                    } else if mode == "adapter-policy-missing" {
+                        Value::Null
                     } else {
                         message["params"]["approvalPolicy"].clone()
                     };
                     let network = if mode == "adapter-policy-mismatch" {
                         json!(true)
+                    } else if mode == "adapter-policy-missing" {
+                        Value::Null
                     } else {
                         message["params"]["config"]["sandbox_workspace_write"]["network_access"]
                             .clone()
                     };
-                    emit(
-                        json!({"id":id,"result":{"thread":{"id":thread_id},"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network}}}),
-                    );
+                    let cwd = if mode == "adapter-cwd-mismatch" {
+                        "/tmp".to_owned()
+                    } else {
+                        message["params"]["cwd"].as_str().unwrap_or("/").to_owned()
+                    };
+                    let roots = if mode == "adapter-policy-missing" {
+                        Value::Null
+                    } else if mode == "adapter-roots-mismatch" {
+                        json!([cwd, "/"])
+                    } else {
+                        json!([cwd])
+                    };
+                    let mut result = json!({"thread":{"id":thread_id},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
+                    if mode == "adapter-policy-missing" {
+                        result.as_object_mut().unwrap().remove("cwd");
+                    }
+                    emit(json!({"id":id,"result":result}));
                 }
                 "thread/read" => emit(
                     json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"]},"turns":[]}}),
                 ),
                 "turn/start" => {
                     if mode == "adapter-disconnect" {
+                        emit(json!({"method":"fixture/turn-start-count","params":{"count":1}}));
                         break;
                     }
                     let thread_id = message["params"]["threadId"].clone();
+                    if mode == "adapter-requests" {
+                        emit(
+                            json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                        );
+                        emit(
+                            json!({"id":"cmd-1","method":"item/commandExecution/requestApproval","params":{"itemId":"item-1","command":"echo safe","threadId":"thr_fixture","turnId":"turn_fixture"}}),
+                        );
+                        continue;
+                    }
                     emit(
                         json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
                     );
@@ -157,9 +261,34 @@ fn main() {
                     } else {
                         "completed"
                     };
-                    emit(
-                        json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":"turn_fixture","status":status,"items":[]}}}),
-                    );
+                    if mode == "adapter-lifecycle" {
+                        emit(
+                            json!({"method":"thread/started","params":{"thread":{"id":thread_id}}}),
+                        );
+                        emit(
+                            json!({"method":"turn/started","params":{"threadId":thread_id,"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                        );
+                        emit(
+                            json!({"method":"item/started","params":{"threadId":thread_id,"turnId":"turn_fixture","item":{"id":"item_fixture","type":"commandExecution"},"startedAtMs":1}}),
+                        );
+                        emit(
+                            json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":"turn_fixture","item":{"id":"item_fixture","type":"commandExecution"},"completedAtMs":2}}),
+                        );
+                    }
+                    let mut terminal = json!({"threadId":thread_id,"turn":{"id":"turn_fixture","status":status,"items":[]}});
+                    if mode == "adapter-terminal-missing-thread" {
+                        terminal.as_object_mut().unwrap().remove("threadId");
+                    }
+                    if mode == "adapter-terminal-missing-turn" {
+                        terminal["turn"].as_object_mut().unwrap().remove("id");
+                    }
+                    if mode == "adapter-terminal-invalid-status" {
+                        terminal["turn"]["status"] = json!("inProgress");
+                    }
+                    if mode == "adapter-terminal-wrong-thread" {
+                        terminal["threadId"] = json!("thr_wrong");
+                    }
+                    emit(json!({"method":"turn/completed","params":terminal}));
                 }
                 _ => emit(json!({"id":id,"result":{}})),
             }
@@ -184,7 +313,7 @@ fn main() {
                 break;
             }
             "oversized" => {
-                println!("{}", "x".repeat(128));
+                println!("{}", "x".repeat(1024));
                 break;
             }
             "unknown" => {

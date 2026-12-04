@@ -1,7 +1,8 @@
 use codex_orchestrator::{
-    TransportConfig,
+    ServerRequest, TransportConfig,
     codex::{
-        AdapterError, ApprovalMode, CodexAdapter, RuntimeEvent, RuntimePolicy, ThreadId, TurnStatus,
+        AdapterError, ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy,
+        ThreadId, TurnStatus, UserInputAnswer, UserInputResponse,
     },
 };
 use serde_json::json;
@@ -149,6 +150,15 @@ async fn failed_and_interrupted_are_distinct_and_uncertain_start_is_not_replayed
         adapter.start_turn("prompt", None, None).await,
         Err(AdapterError::UnknownOutcome(_))
     ));
+    assert!(matches!(
+        adapter.start_turn("must not retry", None, None).await,
+        Err(AdapterError::UnknownOutcome(_))
+    ));
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected fake server's actual start request count");
+    };
+    assert_eq!(raw["count"], 1);
     assert_eq!(adapter.thread_id().unwrap().0, "thr_fixture");
     adapter.shutdown().await;
 }
@@ -191,6 +201,100 @@ async fn refuses_a_known_effective_policy_mismatch() {
 }
 
 #[tokio::test]
+async fn refuses_missing_or_unexpected_effective_workspace_controls() {
+    for mode in [
+        "adapter-cwd-mismatch",
+        "adapter-roots-mismatch",
+        "adapter-policy-missing",
+    ] {
+        let mut adapter =
+            CodexAdapter::connect(config(mode), policy(ApprovalMode::Interactive, false))
+                .await
+                .unwrap();
+        assert!(
+            matches!(
+                adapter.start_thread().await,
+                Err(AdapterError::PolicyConflict(_))
+            ),
+            "{mode}"
+        );
+        assert!(
+            adapter.start_thread().await.is_err(),
+            "uncertain start must not be replayed for {mode}"
+        );
+        adapter.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn recognizes_lifecycle_notifications_and_keeps_bad_terminal_evidence_unresolved() {
+    let mut lifecycle = CodexAdapter::connect(
+        config("adapter-lifecycle"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    lifecycle.start_thread().await.unwrap();
+    lifecycle.start_turn("prompt", None, None).await.unwrap();
+    let mut saw = Vec::new();
+    loop {
+        match lifecycle.next_event().await {
+            Ok(Some(RuntimeEvent::Metadata { method, .. })) => saw.push(method),
+            Ok(Some(RuntimeEvent::Completed(result))) => {
+                assert_eq!(result.status, TurnStatus::Completed);
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => panic!("unexpected lifecycle event"),
+        }
+    }
+    assert_eq!(
+        saw,
+        [
+            "thread/started",
+            "turn/started",
+            "item/started",
+            "item/completed"
+        ]
+    );
+    lifecycle.shutdown().await;
+
+    for mode in [
+        "adapter-terminal-missing-thread",
+        "adapter-terminal-missing-turn",
+        "adapter-terminal-invalid-status",
+        "adapter-terminal-wrong-thread",
+    ] {
+        let mut adapter =
+            CodexAdapter::connect(config(mode), policy(ApprovalMode::Interactive, false))
+                .await
+                .unwrap();
+        adapter.start_thread().await.unwrap();
+        adapter.start_turn("prompt", None, None).await.unwrap();
+        let mut error_seen = false;
+        for _ in 0..5 {
+            match adapter.next_event().await {
+                Err(_) => {
+                    error_seen = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => panic!("expected malformed terminal"),
+            }
+        }
+        assert!(error_seen, "{mode}");
+        assert!(
+            adapter
+                .start_turn("must not overlap", None, None)
+                .await
+                .is_err(),
+            "{mode}"
+        );
+        drop(adapter);
+    }
+}
+
+#[tokio::test]
 async fn shutdown_reports_interrupt_ack_separately_from_terminal_evidence() {
     let mut adapter = CodexAdapter::connect(
         config("turn-controls"),
@@ -215,4 +319,166 @@ async fn shutdown_reports_interrupt_ack_separately_from_terminal_evidence() {
     let outcome = adapter.shutdown().await;
     assert!(outcome.interrupt_request_accepted);
     assert_eq!(outcome.terminal_status, None);
+}
+
+#[tokio::test]
+async fn unattended_policy_overrides_permissive_decisions_and_correlates_requests() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-requests"),
+        policy(ApprovalMode::Unattended, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    adapter.start_turn("prompt", None, None).await.unwrap();
+
+    assert!(matches!(
+        adapter.answer_server_request(
+            ServerRequest { id: json!("forged"), method: "item/commandExecution/requestApproval".into(), params: json!({"itemId":"forged","threadId":"thr_fixture","turnId":"turn_fixture"}) },
+            RequestDecision::Accept,
+        ).await,
+        Err(AdapterError::Malformed(_))
+    ));
+
+    let Some(RuntimeEvent::ServerRequest(command)) = adapter.next_event().await.unwrap() else {
+        panic!("expected command approval request");
+    };
+    let duplicate = command.clone();
+    adapter
+        .answer_server_request(command, RequestDecision::Accept)
+        .await
+        .unwrap();
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected recorded response");
+    };
+    assert_eq!(
+        raw.pointer("/response/result/decision")
+            .and_then(|v| v.as_str()),
+        Some("decline")
+    );
+    assert!(
+        adapter
+            .answer_server_request(duplicate, RequestDecision::Accept)
+            .await
+            .is_err()
+    );
+
+    let Some(RuntimeEvent::ServerRequest(input)) = adapter.next_event().await.unwrap() else {
+        panic!("expected user input request");
+    };
+    adapter
+        .answer_server_request(
+            input,
+            RequestDecision::UserInput(UserInputResponse {
+                answers: [(
+                    "q1".into(),
+                    UserInputAnswer {
+                        answers: vec!["A".into()],
+                    },
+                )]
+                .into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected cancellation response");
+    };
+    assert_eq!(
+        raw.pointer("/response/error/code").and_then(|v| v.as_i64()),
+        Some(-32800)
+    );
+
+    let Some(RuntimeEvent::ServerRequest(mismatch)) = adapter.next_event().await.unwrap() else {
+        panic!("expected identity mismatch request");
+    };
+    assert!(matches!(
+        adapter
+            .answer_server_request(mismatch, RequestDecision::Accept)
+            .await,
+        Err(AdapterError::IdentityMismatch { .. })
+    ));
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected mismatch rejection");
+    };
+    assert_eq!(
+        raw.pointer("/response/error/code").and_then(|v| v.as_i64()),
+        Some(-32600)
+    );
+
+    let Some(RuntimeEvent::ServerRequest(unknown)) = adapter.next_event().await.unwrap() else {
+        panic!("expected unknown request");
+    };
+    adapter
+        .answer_server_request(unknown, RequestDecision::Accept)
+        .await
+        .unwrap();
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected unknown request rejection");
+    };
+    assert_eq!(
+        raw.pointer("/response/error/code").and_then(|v| v.as_i64()),
+        Some(-32601)
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn interactive_explicit_approval_is_the_only_path_that_accepts() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-requests"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    adapter.start_turn("prompt", None, None).await.unwrap();
+    let Some(RuntimeEvent::ServerRequest(request)) = adapter.next_event().await.unwrap() else {
+        panic!("expected approval request")
+    };
+    adapter
+        .answer_server_request(request, RequestDecision::Accept)
+        .await
+        .unwrap();
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected response observation")
+    };
+    assert_eq!(
+        raw.pointer("/response/result/decision")
+            .and_then(|v| v.as_str()),
+        Some("accept")
+    );
+    let Some(RuntimeEvent::ServerRequest(input)) = adapter.next_event().await.unwrap() else {
+        panic!("expected user input request")
+    };
+    adapter
+        .answer_server_request(
+            input,
+            RequestDecision::UserInput(UserInputResponse {
+                answers: [(
+                    "q1".into(),
+                    UserInputAnswer {
+                        answers: vec!["A".into()],
+                    },
+                )]
+                .into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let Some(RuntimeEvent::UnknownAdditive { raw, .. }) = adapter.next_event().await.unwrap()
+    else {
+        panic!("expected answer observation")
+    };
+    assert_eq!(
+        raw.pointer("/response/result/answers/q1/answers/0")
+            .and_then(|v| v.as_str()),
+        Some("A")
+    );
+    drop(adapter);
 }
