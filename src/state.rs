@@ -374,6 +374,19 @@ impl RepositoryState {
         Ok(())
     }
 
+    pub fn set_provider_turn_id(
+        &mut self,
+        id: &str,
+        provider_turn_id: &str,
+    ) -> Result<(), StateError> {
+        self.connection.execute(
+            "UPDATE provider_turns SET provider_turn_id=?2, updated_at=?3 WHERE id=?1",
+            params![id, provider_turn_id, now_ms()?],
+        )?;
+        ensure_updated("provider turn", self.connection.changes())?;
+        Ok(())
+    }
+
     pub fn record_turn_usage(
         &mut self,
         id: &str,
@@ -484,6 +497,26 @@ impl RepositoryState {
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                 row.get(0)
             })?)
+    }
+
+    pub fn record_exists(&self, table: &str, id: &str) -> Result<bool, StateError> {
+        const TABLES: &[&str] = &["projects", "workspaces", "task_revisions"];
+        if !TABLES.contains(&table) {
+            return Err(StateError::Git("unsupported state table".into()));
+        }
+        Ok(self.connection.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn has_unresolved_task_execution(&self, task_id: &str) -> Result<bool, StateError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown'))",
+            [task_id],
+            |row| row.get(0),
+        )?)
     }
 }
 

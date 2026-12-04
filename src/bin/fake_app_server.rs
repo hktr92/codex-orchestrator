@@ -89,7 +89,7 @@ fn main() {
             let id = message["id"].clone();
             match method {
                 "model/list" => emit(
-                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[]}]}}),
+                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}]}}),
                 ),
                 "account/read" | "account/rateLimits/read" => {
                     emit(json!({"id":id,"error":{"code":-32601,"message":"unavailable"}}))

@@ -1,0 +1,632 @@
+//! One explicitly selected task through admission, runtime execution, and durable agent outcome.
+//! Validation and Git integration intentionally belong to later host-runner work.
+
+use crate::{
+    codex::{
+        ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy, ThreadId,
+        TurnStatus,
+    },
+    controls,
+    preflight::run_preflight,
+    project::{EffectiveTask, Project, TaskSpec},
+    state::{
+        AttemptStatus, ExecutionRecord, ExecutionStatus, RepositoryState, RuntimeStatus,
+        UsageSnapshot,
+    },
+    workspace::GitRepository,
+};
+use serde_json::Value;
+use sha2::Digest;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug)]
+pub struct RunOptions {
+    pub project_root: PathBuf,
+    pub task_id: String,
+    pub codex_executable: PathBuf,
+    pub interactive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentOutcome {
+    CompletedUnvalidated,
+    Failed(String),
+    Interrupted,
+    Unknown(String),
+    BlockedInput,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    pub task_id: String,
+    pub execution_id: String,
+    pub attempt_id: String,
+    pub session_id: String,
+    pub provider_session_id: Option<String>,
+    pub provider_turn_id: Option<String>,
+    pub outcome: AgentOutcome,
+}
+
+fn new_id(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{prefix}-{time}-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn read_workspace_instructions(workspace: &Path) -> Result<Vec<u8>, String> {
+    let path = workspace.join("AGENTS.md");
+    std::fs::read(&path).map_err(|error| format!("read workspace AGENTS.md: {error}"))
+}
+
+fn make_prompt(task: &TaskSpec, instructions: &[u8]) -> Result<String, String> {
+    let instructions =
+        std::str::from_utf8(instructions).map_err(|_| "AGENTS.md is not valid UTF-8")?;
+    let specification =
+        std::str::from_utf8(&task.bytes).map_err(|_| "task specification is not valid UTF-8")?;
+    Ok(format!(
+        "You are executing one explicitly selected task in this repository. Follow AGENTS.md and the selected canonical task specification. Make only the requested scoped workspace edits. Do not stage, commit, push, merge, invoke task.py, Codex, or nested coding agents. Do not claim validation or integration success.\n\n--- AGENTS.md ---\n{instructions}\n\n--- Canonical task {} ---\n{specification}",
+        task.metadata.id
+    ))
+}
+
+fn effort_supported(model: &controls::ModelInfo, effort: &str) -> bool {
+    let Some(efforts) = model.supported_reasoning_efforts.as_ref() else {
+        return false;
+    };
+    efforts.iter().any(|entry| {
+        entry.as_str() == Some(effort)
+            || entry.get("reasoningEffort").and_then(Value::as_str) == Some(effort)
+    })
+}
+
+fn usage_snapshot(value: Option<&crate::codex::UsageBreakdown>) -> UsageSnapshot {
+    let to_i64 = |number: Option<u64>| number.and_then(|number| i64::try_from(number).ok());
+    value.map_or_else(UsageSnapshot::default, |value| UsageSnapshot {
+        input_tokens: to_i64(value.input_tokens),
+        cached_input_tokens: to_i64(value.cached_input_tokens),
+        output_tokens: to_i64(value.output_tokens),
+        reasoning_tokens: to_i64(value.reasoning_output_tokens),
+        total_tokens: to_i64(value.total_tokens),
+    })
+}
+
+fn policy_snapshot(effective: &EffectiveTask, interactive: bool) -> String {
+    let approval = if interactive && effective.approval_mode == "on-request" {
+        "on-request"
+    } else {
+        "never"
+    };
+    serde_json::json!({
+        "sandbox":"workspace-write",
+        "network_access":effective.network,
+        "approval_policy":approval,
+        "mode": if approval == "never" { "unattended" } else { "interactive" },
+    })
+    .to_string()
+}
+
+/// Execute one selected task. The executable path is the narrow runtime injection point used by
+/// offline fake-process tests; no other runtime is started by this lifecycle.
+pub async fn run(options: RunOptions) -> Result<RunReport, String> {
+    let project = Project::load(&options.project_root)?;
+    let task = project
+        .tasks
+        .iter()
+        .find(|task| task.metadata.id == options.task_id)
+        .ok_or_else(|| format!("selected task {} was not found", options.task_id))?;
+    let effective = project.effective(task, None, None)?;
+    if !task.metadata.depends_on.is_empty() {
+        return Err(
+            "selected task has dependencies that this single-task runner cannot reconcile yet"
+                .into(),
+        );
+    }
+
+    let repository = GitRepository::discover(&project.root)?;
+    let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
+    let _lock = lock_state.try_lock().map_err(|error| error.to_string())?;
+    let workspace = repository.resolve_workspace(&project, task)?;
+    workspace.verify_task_spec(&project, task)?;
+    let preflight = run_preflight(
+        &workspace,
+        &project.root,
+        &task.path,
+        &task.bytes,
+        &effective.preflight,
+        Duration::from_secs(project.config.runtime.request_timeout_seconds),
+    )
+    .await;
+    if !preflight.passed {
+        return Err(format!(
+            "preflight failed before runtime start: {:?}",
+            preflight.error
+        ));
+    }
+
+    // Unknown versions are admitted only after the actual non-model handshake and required
+    // model/list check. A selected model and requested reasoning effort must be advertised.
+    let version = controls::installed_version(
+        options
+            .codex_executable
+            .to_str()
+            .ok_or("runtime executable path is not UTF-8")?,
+    )
+    .map_err(|error| format!("runtime compatibility check failed: {error}"))?;
+    let mut probe_config = controls::default_config(&options.codex_executable, &workspace.path);
+    probe_config.startup_timeout =
+        Duration::from_secs(project.config.runtime.startup_timeout_seconds);
+    probe_config.request_timeout =
+        Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    let (_compatibility, capabilities) = controls::check_compatibility(probe_config, version)
+        .await
+        .map_err(|error| format!("runtime compatibility check failed: {error}"))?;
+    let model = capabilities
+        .models
+        .iter()
+        .find(|model| model.id == effective.model || model.model == effective.model)
+        .ok_or_else(|| format!("requested model {:?} is not available", effective.model))?;
+    if !effort_supported(model, &effective.effort) {
+        return Err(format!(
+            "requested reasoning effort {:?} is not advertised for model {:?}",
+            effective.effort, effective.model
+        ));
+    }
+    let instructions = read_workspace_instructions(&workspace.path)?;
+    let prompt = make_prompt(task, &instructions)?;
+    let interactive = options.interactive
+        && effective.approval_mode == "on-request"
+        && std::io::IsTerminal::is_terminal(&std::io::stdin());
+
+    // Keep a dedicated state connection for lifecycle writes while lock_state owns the shared lock.
+    let mut state = RepositoryState::open(&workspace.path).map_err(|error| error.to_string())?;
+    let project_id = format!(
+        "project-{:x}",
+        sha2::Sha256::digest(project.root.as_os_str().as_encoded_bytes())
+    );
+    let workspace_id = workspace.id.clone();
+    let revision_id = format!("revision-{}-{}", task.metadata.id, task.sha256);
+    let execution_id = new_id("execution");
+    let attempt_id = new_id("attempt");
+    let session_id = new_id("session");
+    let turn_record_id = new_id("provider-turn");
+    let current_head = workspace.head.clone();
+    if !state
+        .record_exists("projects", &project_id)
+        .map_err(|error| error.to_string())?
+    {
+        state
+            .create_project(&project_id, project.root.to_string_lossy().as_ref())
+            .map_err(|error| error.to_string())?;
+    }
+    if !state
+        .record_exists("workspaces", &workspace_id)
+        .map_err(|error| error.to_string())?
+    {
+        state
+            .create_workspace(
+                &workspace_id,
+                &project_id,
+                workspace.path.to_string_lossy().as_ref(),
+                Some(&workspace.branch),
+                Some(&workspace.base_commit),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    if !state
+        .record_exists("task_revisions", &revision_id)
+        .map_err(|error| error.to_string())?
+    {
+        state
+            .create_task_revision(
+                &revision_id,
+                &project_id,
+                &task.metadata.id,
+                &task.sha256,
+                &task.bytes,
+                &task.sha256,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    if state
+        .has_unresolved_task_execution(&task.metadata.id)
+        .map_err(|error| error.to_string())?
+    {
+        return Err(
+            "task has a prior running or unknown execution; refusing an automatic replay".into(),
+        );
+    }
+    state
+        .create_execution(ExecutionRecord {
+            id: &execution_id,
+            workspace_id: &workspace_id,
+            task_revision_id: &revision_id,
+            model: &effective.model,
+            effort: &effective.effort,
+            policy: &policy_snapshot(&effective, interactive),
+            code_head: Some(&current_head),
+        })
+        .map_err(|error| error.to_string())?;
+    state
+        .transition_execution(&execution_id, ExecutionStatus::Running)
+        .map_err(|error| error.to_string())?;
+    state
+        .create_attempt(&attempt_id, &execution_id, 1)
+        .map_err(|error| error.to_string())?;
+    state
+        .create_runtime_session(&session_id, &execution_id, &attempt_id, "codex-app-server")
+        .map_err(|error| error.to_string())?;
+    state
+        .create_provider_turn(&turn_record_id, &session_id, 1, None)
+        .map_err(|error| error.to_string())?;
+
+    let provider_policy = RuntimePolicy {
+        mode: if interactive {
+            ApprovalMode::Interactive
+        } else {
+            ApprovalMode::Unattended
+        },
+        network_access: effective.network,
+        cwd: workspace.path.clone(),
+        model: effective.model.clone(),
+    };
+    let mut runtime_config = controls::default_config(&options.codex_executable, &workspace.path);
+    runtime_config.startup_timeout =
+        Duration::from_secs(project.config.runtime.startup_timeout_seconds);
+    runtime_config.request_timeout =
+        Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    let mut adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            state
+                .transition_provider_turn(&turn_record_id, RuntimeStatus::Unknown)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_runtime_session(&session_id, RuntimeStatus::Unknown)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_attempt(&attempt_id, AttemptStatus::Unknown)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_execution(&execution_id, ExecutionStatus::Unknown)
+                .map_err(|e| e.to_string())?;
+            return Ok(report(
+                &task.metadata.id,
+                execution_id,
+                attempt_id,
+                session_id,
+                None,
+                None,
+                AgentOutcome::Unknown(error.to_string()),
+            ));
+        }
+    };
+
+    let provider_session_id = match adapter.start_thread().await {
+        Ok(ThreadId(id)) => {
+            state
+                .set_runtime_session_id(&session_id, &id)
+                .map_err(|error| error.to_string())?;
+            Some(id)
+        }
+        Err(error) => {
+            let unknown = matches!(error, crate::codex::AdapterError::UnknownOutcome(_));
+            let status = if unknown {
+                RuntimeStatus::Unknown
+            } else {
+                RuntimeStatus::Failed
+            };
+            let _shutdown = adapter.shutdown().await;
+            state
+                .transition_provider_turn(&turn_record_id, status)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_runtime_session(&session_id, status)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_attempt(
+                    &attempt_id,
+                    if unknown {
+                        AttemptStatus::Unknown
+                    } else {
+                        AttemptStatus::Failed
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_execution(
+                    &execution_id,
+                    if unknown {
+                        ExecutionStatus::Unknown
+                    } else {
+                        ExecutionStatus::AgentFailed
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(report(
+                &task.metadata.id,
+                execution_id,
+                attempt_id,
+                session_id,
+                None,
+                None,
+                if unknown {
+                    AgentOutcome::Unknown(error.to_string())
+                } else {
+                    AgentOutcome::Failed(error.to_string())
+                },
+            ));
+        }
+    };
+    let turn_id = match adapter
+        .start_turn(&prompt, Some(&effective.effort), None)
+        .await
+    {
+        Ok(turn) => {
+            state
+                .set_provider_turn_id(&turn_record_id, &turn.0)
+                .map_err(|error| error.to_string())?;
+            turn
+        }
+        Err(error) => {
+            let unknown = matches!(error, crate::codex::AdapterError::UnknownOutcome(_));
+            let status = if unknown {
+                RuntimeStatus::Unknown
+            } else {
+                RuntimeStatus::Failed
+            };
+            let _shutdown = adapter.shutdown().await;
+            state
+                .transition_provider_turn(&turn_record_id, status)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_runtime_session(&session_id, status)
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_attempt(
+                    &attempt_id,
+                    if unknown {
+                        AttemptStatus::Unknown
+                    } else {
+                        AttemptStatus::Failed
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            state
+                .transition_execution(
+                    &execution_id,
+                    if unknown {
+                        ExecutionStatus::Unknown
+                    } else {
+                        ExecutionStatus::AgentFailed
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(report(
+                &task.metadata.id,
+                execution_id,
+                attempt_id,
+                session_id,
+                provider_session_id,
+                None,
+                if unknown {
+                    AgentOutcome::Unknown(error.to_string())
+                } else {
+                    AgentOutcome::Failed(error.to_string())
+                },
+            ));
+        }
+    };
+
+    let mut last_usage = UsageSnapshot::default();
+    let mut cumulative_usage = UsageSnapshot::default();
+    let mut unresolved_critical = false;
+    let deadline = Duration::from_secs(180);
+    let interrupt_timeout = Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let outcome = loop {
+        let next = tokio::select! {
+            signal = &mut ctrl_c => {
+                if signal.is_err() {
+                    break AgentOutcome::Unknown("failed to observe user interruption".into());
+                }
+                if let Err(error) = adapter.interrupt_active().await {
+                    break AgentOutcome::Unknown(format!("interrupt request failed; remote outcome unknown: {error}"));
+                }
+                let terminal = tokio::time::timeout(interrupt_timeout, async {
+                    loop {
+                        match adapter.next_event().await {
+                            Ok(Some(RuntimeEvent::Completed(result))) if result.id == turn_id => return Some(result.status),
+                            Ok(Some(RuntimeEvent::ServerRequest(request))) => {
+                                let _ = adapter.answer_server_request(request, RequestDecision::Cancel).await;
+                            }
+                            Ok(Some(_)) => {},
+                            Ok(None) | Err(_) => return None,
+                        }
+                    }
+                }).await;
+                break match terminal {
+                    Ok(Some(TurnStatus::Interrupted)) => AgentOutcome::Interrupted,
+                    _ => AgentOutcome::Unknown("interrupt was requested but matching interrupted terminal evidence was not observed".into()),
+                };
+            }
+            event = tokio::time::timeout(deadline, adapter.next_event()) => event
+        };
+        match next {
+            Err(_) => {
+                break AgentOutcome::Unknown(
+                    "task turn timed out; remote outcome unknown; do not retry automatically"
+                        .into(),
+                );
+            }
+            Ok(Err(error)) => break AgentOutcome::Unknown(error.to_string()),
+            Ok(Ok(None)) => {
+                break AgentOutcome::Unknown(
+                    "runtime stream ended before terminal evidence".into(),
+                );
+            }
+            Ok(Ok(Some(RuntimeEvent::Historical { .. }))) => continue,
+            Ok(Ok(Some(RuntimeEvent::Usage {
+                thread_id,
+                turn_id: usage_turn,
+                usage,
+            }))) => {
+                if provider_session_id.as_deref() != Some(thread_id.0.as_str())
+                    || usage_turn != turn_id
+                {
+                    unresolved_critical = true;
+                    continue;
+                }
+                if let Some(value) = usage.last {
+                    last_usage = usage_snapshot(Some(&value));
+                }
+                if let Some(value) = usage.total {
+                    cumulative_usage = usage_snapshot(Some(&value));
+                }
+                state
+                    .record_turn_usage(&turn_record_id, &last_usage, &cumulative_usage)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(Ok(Some(RuntimeEvent::ServerRequest(request)))) => {
+                let decision = if interactive {
+                    interactive_decision(&request)
+                } else {
+                    RequestDecision::Cancel
+                };
+                if let Err(error) = adapter.answer_server_request(request, decision).await {
+                    unresolved_critical = true;
+                    eprintln!("server request safely rejected: {error}");
+                }
+            }
+            Ok(Ok(Some(RuntimeEvent::UnknownCritical { method, .. }))) => {
+                eprintln!("unsupported critical runtime event: {method}");
+                unresolved_critical = true;
+            }
+            Ok(Ok(Some(RuntimeEvent::Completed(result)))) => {
+                if result.id != turn_id {
+                    unresolved_critical = true;
+                    continue;
+                }
+                break match result.status {
+                    TurnStatus::Completed if adapter.input_blocked() => AgentOutcome::BlockedInput,
+                    TurnStatus::Completed if unresolved_critical => AgentOutcome::Unknown(
+                        "terminal event followed an unresolved critical runtime event".into(),
+                    ),
+                    TurnStatus::Completed => AgentOutcome::CompletedUnvalidated,
+                    TurnStatus::Failed => {
+                        AgentOutcome::Failed("provider reported terminal failed status".into())
+                    }
+                    TurnStatus::Interrupted => AgentOutcome::Interrupted,
+                    other => {
+                        AgentOutcome::Unknown(format!("provider terminal status was {other:?}"))
+                    }
+                };
+            }
+            Ok(Ok(Some(_))) => {}
+        }
+    };
+    let shutdown = adapter.shutdown().await;
+    let outcome = if shutdown.terminal_status == Some(TurnStatus::Interrupted) {
+        AgentOutcome::Interrupted
+    } else if outcome == AgentOutcome::CompletedUnvalidated
+        && shutdown
+            .terminal_status
+            .is_some_and(|status| status != TurnStatus::Completed)
+    {
+        AgentOutcome::Unknown("shutdown evidence conflicts with completed terminal event".into())
+    } else {
+        outcome
+    };
+    let (runtime_status, attempt_status, execution_status) = match &outcome {
+        AgentOutcome::CompletedUnvalidated => (
+            RuntimeStatus::Completed,
+            AttemptStatus::Succeeded,
+            ExecutionStatus::AgentSucceeded,
+        ),
+        AgentOutcome::Failed(_) => (
+            RuntimeStatus::Failed,
+            AttemptStatus::Failed,
+            ExecutionStatus::AgentFailed,
+        ),
+        AgentOutcome::Interrupted => (
+            RuntimeStatus::Interrupted,
+            AttemptStatus::Interrupted,
+            ExecutionStatus::Interrupted,
+        ),
+        AgentOutcome::BlockedInput | AgentOutcome::Unknown(_) => (
+            RuntimeStatus::Unknown,
+            AttemptStatus::Unknown,
+            ExecutionStatus::Unknown,
+        ),
+    };
+    state
+        .transition_provider_turn(&turn_record_id, runtime_status)
+        .map_err(|error| error.to_string())?;
+    state
+        .transition_runtime_session(&session_id, runtime_status)
+        .map_err(|error| error.to_string())?;
+    state
+        .transition_attempt(&attempt_id, attempt_status)
+        .map_err(|error| error.to_string())?;
+    state
+        .transition_execution(&execution_id, execution_status)
+        .map_err(|error| error.to_string())?;
+    Ok(report(
+        &task.metadata.id,
+        execution_id,
+        attempt_id,
+        session_id,
+        provider_session_id,
+        Some(turn_id.0),
+        outcome,
+    ))
+}
+
+fn report(
+    task_id: &str,
+    execution_id: String,
+    attempt_id: String,
+    session_id: String,
+    provider_session_id: Option<String>,
+    provider_turn_id: Option<String>,
+    outcome: AgentOutcome,
+) -> RunReport {
+    RunReport {
+        task_id: task_id.into(),
+        execution_id,
+        attempt_id,
+        session_id,
+        provider_session_id,
+        provider_turn_id,
+        outcome,
+    }
+}
+
+fn interactive_decision(request: &crate::ServerRequest) -> RequestDecision {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return RequestDecision::Cancel;
+    }
+    eprint!(
+        "Codex request {}: accept, decline, or cancel? ",
+        request.method
+    );
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return RequestDecision::Cancel;
+    }
+    match line.trim() {
+        "accept" => RequestDecision::Accept,
+        "decline" => RequestDecision::Decline,
+        _ => RequestDecision::Cancel,
+    }
+}

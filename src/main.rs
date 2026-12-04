@@ -33,6 +33,9 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().map(String::as_str) == Some("run") {
+        return run_task(&args).await;
+    }
     if matches!(args.first().map(String::as_str), Some("project" | "tasks")) {
         return run_inspection(&args);
     }
@@ -313,6 +316,65 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ => return Err("expected doctor, models or probe".into()),
+    }
+    Ok(())
+}
+
+async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let project_root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let task_id = value("--task").ok_or("run requires --task ID")?;
+    let codex_executable = value("--codex")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "codex".into());
+    let report = codex_orchestrator::execution::run(codex_orchestrator::execution::RunOptions {
+        project_root,
+        task_id,
+        codex_executable,
+        interactive: args.iter().any(|arg| arg == "--interactive"),
+    })
+    .await?;
+    println!("task_id: {}", report.task_id);
+    println!("execution_id: {}", report.execution_id);
+    println!("attempt_id: {}", report.attempt_id);
+    println!("session_id: {}", report.session_id);
+    println!(
+        "provider_session_id: {}",
+        report.provider_session_id.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "provider_turn_id: {}",
+        report.provider_turn_id.as_deref().unwrap_or("unknown")
+    );
+    match report.outcome {
+        codex_orchestrator::execution::AgentOutcome::CompletedUnvalidated => {
+            println!("outcome: agent-completed/unvalidated");
+        }
+        codex_orchestrator::execution::AgentOutcome::Failed(message) => {
+            return Err(Box::new(ExitSignal(2, format!("agent failed: {message}"))));
+        }
+        codex_orchestrator::execution::AgentOutcome::Interrupted => {
+            return Err(Box::new(ExitSignal(3, "agent turn interrupted".into())));
+        }
+        codex_orchestrator::execution::AgentOutcome::Unknown(message) => {
+            return Err(Box::new(ExitSignal(
+                4,
+                format!("agent outcome unknown: {message}"),
+            )));
+        }
+        codex_orchestrator::execution::AgentOutcome::BlockedInput => {
+            return Err(Box::new(ExitSignal(
+                5,
+                "agent blocked on required input".into(),
+            )));
+        }
     }
     Ok(())
 }
