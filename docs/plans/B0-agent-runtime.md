@@ -25,7 +25,7 @@ From clean updated main, with configured Codex CLI, Python and Rust:
 ./task.py next
 ```
 
-All four tasks share batch/b0 worktree. Review each task and use next only after its gate passes. No changes to task spec while active. B0-0001 owner review has been resolved in R1–R7. Before B0-0002, sync the amended main into batch/b0 with an ancestry-preserving merge (not rebase or squash); task.py requires task bytes to match. Do not rerun or rewrite the validated research task. Each task makes a scoped local commit after its checks, then task.py independently validates the committed result. Owner manually pushes the validated batch branch and creates/reuses a single draft PR until publication automation exists. Human owns review and merge.
+All four tasks share batch/b0 worktree. Review each task and use next only after its gate passes. No changes to task spec while active. B0-0001 owner review has been resolved in R1–R7. Before B0-0002, sync the amended main into batch/b0 with an ancestry-preserving merge (not rebase or squash); task.py requires task bytes to match. Do not rerun or rewrite the validated research task. The host task.py validates candidate changes, commits them, revalidates the committed result and pushes the exact validated batch HEAD. The owner creates/reuses a single draft PR manually. Review existing dirty changes before --validate-only --commit-existing; retry failed push with --publish-only. Human owns review and merge.
 
 ## Exit gate
 
