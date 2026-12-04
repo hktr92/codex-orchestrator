@@ -10,7 +10,7 @@ Project and workspace are distinct: a project has canonical specs and policies; 
 
 Separate task, execution, session, attempt and provider turn. Persist transactionally in repository-scoped SQLite under Git common dir. Reconcile against Git/runtime after interruption; never destroy uncommitted changes. Validation evidence binds exact code, task revision and effective validation policy; integration and acceptance are separate.
 
-Sequential local execution. No automatic push/merge or permission elevation. Bounded retries; pause on missing inputs/resources. Distinguish tokens from quota and API-equivalent cost. No paid/reset automation.
+Sequential local execution. Runner-owned batch publication to its configured remote branch and one draft PR per batch; no direct main push, automatic merge, force-push or permission elevation. Worker commits remain local. Bounded retries; pause on missing inputs/resources. Distinguish tokens from quota and API-equivalent cost. No paid/reset automation.
 
 One canonical task format derived from EPS. Fiscally migrates rather than retaining prototype task discovery. Archive docs/issues/, preserve IDs/provenance, do not claim historical validation without evidence. Existing checkout and batch worktree supported through generic configuration.
 

@@ -20,7 +20,7 @@ IDs are stable feature references, not executable task IDs. All implementation i
 | ORCH-0014 | Execution reporting | B2 |
 | ORCH-0015 | Specification revision tracking | B1/B3 |
 | ORCH-0016 | Incremental validation lifecycle | B1/B4 |
-| ORCH-0017 | Batch PR automation | Post-v0.1 |
+| ORCH-0017 | Batch push and draft PR creation/reuse (advanced PR lifecycle deferred) | B2 |
 | ORCH-0018 | Independent agent review | Post-v0.1 |
 | ORCH-0019 | Parallel task execution | Post-v0.1 |
 | ORCH-0020 | Model and effort benchmarking | Post-v0.1 |

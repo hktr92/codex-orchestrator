@@ -32,7 +32,7 @@ Exit gate: Execute a fixture task, persist evidence and validate independently; 
 | B2-0001 | Dependency graph and scheduler | B1-0005 |
 | B2-0002 | Recovery and crash reconciliation | B1-0005 |
 | B2-0003 | Logs, usage accounting and reports | B2-0002 |
-| B2-0004 | Legacy SQLite import and self-hosting cutover | B2-0001, B2-0003 |
+| B2-0004 | Legacy SQLite import, batch publication and self-hosting cutover | B2-0001, B2-0003 |
 
 Exit gate: Import legacy evidence with provenance; no simultaneous runners; install binary outside managed checkout; human review and cutover.
 
@@ -59,7 +59,7 @@ Exit gate: Approved migration in Fiscally repository, archive docs/issues/, actu
 
 ## Invariants across batches
 
-- Human approves batch specification, reviews and merges preserving ancestry. No automatic push/merge; no nested agent calls from workers.
+- Human approves batch specification, reviews and merges preserving ancestry. Runner-owned batch push and draft PR creation/reuse; publish only validated task commits after initial branch setup. No automatic main push/merge, force-push or nested agent calls from workers. Python publication remains manual until implemented.
 - Canonical format follows EPS task specifications, evolved deliberately; Fiscally docs/issues/ becomes archive. No parallel legacy parsers or mandatory support for its prototype CLI.
 - Keep workspace identity separate from project and session. Support both approved local strategies by release; no UI-specific architecture in engine.
 - Record exact evidence and unknowns. Keep fallback runner usable, migrate state explicitly and do not let Python and Rust execute concurrently.

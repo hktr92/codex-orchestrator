@@ -32,7 +32,7 @@ No orchestration LLM. Bounded policy decisions based on runtime events, outcomes
 
 ## D8 — Explicit integration
 
-Human review, push and merge. Never automatically push or merge main. Preserve validated ancestry or explicitly revalidate.
+Amended by owner after B0-0001: the runner publishes batch branches and creates/reuses one draft PR per batch; workers make scoped local task commits after their checks, then the runner independently validates the exact committed result before publishing each successful task. Push a new batch branch on worktree creation; if it has no commits ahead of the base, defer PR creation until the first validated commit. Never push directly to main, force-push, automatically mark ready, approve or merge. Human review and merge remain mandatory. Preserve validated ancestry or explicitly revalidate. Publication failure is distinct from task validation failure; retry publication without re-running the model. Until runner publication is implemented, the owner executes these Git/GitHub operations manually.
 
 ## D9 — Self-hosting
 
