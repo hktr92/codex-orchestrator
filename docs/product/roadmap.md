@@ -11,7 +11,7 @@ Approved direction; detailed specifications are authored one batch at a time. Th
 | B0-0003 | Codex adapter, sessions, turns and streaming | B0-0002 |
 | B0-0004 | Runtime controls, capabilities and owner smoke gate | B0-0003 |
 
-Exit gate: Fake-server gates plus owner-run real smoke; approved protocol baseline.
+Exit gate: Fake-server gates plus owner-run real smoke; approved protocol baseline and R1–R7 runtime policies.
 
 ## B1 — Single-task execution
 
@@ -21,9 +21,9 @@ Exit gate: Fake-server gates plus owner-run real smoke; approved protocol baseli
 | B1-0002 | Persistent execution state and migrations | B1-0001 |
 | B1-0003 | Git workspace and preflight | B1-0001 |
 | B1-0004 | Single-task execution lifecycle | B1-0002, B1-0003 |
-| B1-0005 | Independent validation and evidence | B1-0004 |
+| B1-0005 | Independent validation, host-owned task commit and evidence | B1-0004 |
 
-Exit gate: Execute a fixture task, persist evidence and validate independently; workspace paths safe.
+Exit gate: Execute a fixture task, host-commit only scoped changes, persist evidence and validate the exact commit independently; workspace paths safe. No agent Git-metadata write exception merely to commit.
 
 ## B2 — EPS runner parity and self-hosting
 
@@ -59,10 +59,10 @@ Exit gate: Approved migration in Fiscally repository, archive docs/issues/, actu
 
 ## Invariants across batches
 
-- Human approves batch specification, reviews and merges preserving ancestry. Runner-owned batch push and draft PR creation/reuse; publish only validated task commits after initial branch setup. No automatic main push/merge, force-push or nested agent calls from workers. Python publication remains manual until implemented.
+- Human approves batch specification, reviews and merges preserving ancestry. Runner-owned batch push and draft PR creation/reuse; publish only validated task commits after initial branch setup. No automatic main push/merge, force-push or nested agent calls from workers. Python publication remains manual until implemented; Python worker commits are unchanged, whereas Rust owns task commits (R4).
 - Canonical format follows EPS task specifications, evolved deliberately; Fiscally docs/issues/ becomes archive. No parallel legacy parsers or mandatory support for its prototype CLI.
 - Keep workspace identity separate from project and session. Support both approved local strategies by release; no UI-specific architecture in engine.
 - Record exact evidence and unknowns. Keep fallback runner usable, migrate state explicitly and do not let Python and Rust execute concurrently.
-- Resource controls must not claim hard in-flight limits unless runtime enforces them. No automatic paid/reset actions.
+- Resource controls must not claim hard in-flight limits unless runtime enforces them. No automatic paid/reset actions. Apply approved R3 explicit runtime policy, R5 compatibility gate and R6 bounded transport/recovery invariants; no blind retries after unknown remote outcomes.
 
 No duration promise; estimate remaining work after B0 protocol evidence. Protect Fiscally delivery: if cutover is blocked, retain existing runner instead of expanding scope.
