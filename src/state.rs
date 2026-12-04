@@ -1,0 +1,1023 @@
+//! Repository-scoped durable execution records and Python-compatible exclusion.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug)]
+pub enum StateError {
+    Io(io::Error),
+    Sql(rusqlite::Error),
+    Git(String),
+    InvalidTransition {
+        entity: &'static str,
+        from: String,
+        to: String,
+    },
+    UnsupportedPlatform,
+}
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+            Self::Sql(error) => write!(f, "SQLite error: {error}"),
+            Self::Git(message) => write!(f, "Git error: {message}"),
+            Self::InvalidTransition { entity, from, to } => {
+                write!(f, "invalid {entity} transition: {from} -> {to}")
+            }
+            Self::UnsupportedPlatform => {
+                f.write_str("repository locking is supported only on POSIX platforms")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StateError {}
+impl From<io::Error> for StateError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+impl From<rusqlite::Error> for StateError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sql(value)
+    }
+}
+
+/// Distinguishes confirmed terminal outcomes from an interrupted or unknowable run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionStatus {
+    Queued,
+    Running,
+    AgentSucceeded,
+    AgentFailed,
+    Unknown,
+    Interrupted,
+    Validated,
+    ValidationFailed,
+}
+impl ExecutionStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::AgentSucceeded => "agent_succeeded",
+            Self::AgentFailed => "agent_failed",
+            Self::Unknown => "unknown",
+            Self::Interrupted => "interrupted",
+            Self::Validated => "validated",
+            Self::ValidationFailed => "validation_failed",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "agent_succeeded" => Self::AgentSucceeded,
+            "agent_failed" => Self::AgentFailed,
+            "unknown" => Self::Unknown,
+            "interrupted" => Self::Interrupted,
+            "validated" => Self::Validated,
+            "validation_failed" => Self::ValidationFailed,
+            _ => return None,
+        })
+    }
+    fn permits(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Queued, Self::Running)
+                | (
+                    Self::Running,
+                    Self::AgentSucceeded | Self::AgentFailed | Self::Unknown | Self::Interrupted
+                )
+                | (Self::AgentSucceeded, Self::ValidationFailed)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Unknown,
+    Interrupted,
+}
+impl AttemptStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::Interrupted => "interrupted",
+        }
+    }
+    fn permits(self, next: Self) -> bool {
+        self == Self::Running && next != Self::Running
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeStatus {
+    Running,
+    Completed,
+    Failed,
+    Unknown,
+    Interrupted,
+}
+impl RuntimeStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::Interrupted => "interrupted",
+        }
+    }
+    fn permits(self, next: Self) -> bool {
+        self == Self::Running && next != Self::Running
+    }
+}
+
+/// Snapshot fields are nullable because a missing provider value is not zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageSnapshot {
+    pub input_tokens: Option<i64>,
+    pub cached_input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepositoryPaths {
+    pub common_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub database: PathBuf,
+    pub lock: PathBuf,
+}
+
+pub struct ExecutionRecord<'a> {
+    pub id: &'a str,
+    pub workspace_id: &'a str,
+    pub task_revision_id: &'a str,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub policy: &'a str,
+    pub code_head: Option<&'a str>,
+}
+
+pub struct ValidationRecord<'a> {
+    pub id: &'a str,
+    pub execution_id: &'a str,
+    pub task_revision_id: &'a str,
+    pub policy_revision: &'a str,
+    pub code_head: &'a str,
+    pub command: &'a str,
+    pub exit_code: Option<i64>,
+    pub evidence: &'a [u8],
+}
+
+pub struct RepositoryState {
+    paths: RepositoryPaths,
+    connection: Connection,
+}
+
+impl RepositoryState {
+    /// Resolve common Git metadata with Git itself, including linked worktrees and relative gitdirs.
+    pub fn open(repository: impl AsRef<Path>) -> Result<Self, StateError> {
+        let common_dir = git_common_dir(repository.as_ref())?;
+        Self::open_common_dir(common_dir)
+    }
+
+    /// Open against an already-resolved common directory; useful for deterministic isolated tests.
+    pub fn open_common_dir(common_dir: impl AsRef<Path>) -> Result<Self, StateError> {
+        let common_dir = common_dir.as_ref().canonicalize()?;
+        let state_dir = common_dir.join("orchestrator-task-state");
+        fs::create_dir_all(&state_dir)?;
+        let paths = RepositoryPaths {
+            database: state_dir.join("runtime.sqlite3"),
+            lock: state_dir.join("runner.lock"),
+            common_dir,
+            state_dir,
+        };
+        let mut connection = Connection::open(&paths.database)?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        migrate(&mut connection)?;
+        Ok(Self { paths, connection })
+    }
+
+    pub fn paths(&self) -> &RepositoryPaths {
+        &self.paths
+    }
+
+    /// Acquire exactly the lock file and flock mode used by task.py. The file is never removed.
+    pub fn try_lock(&self) -> Result<RepositoryLock, StateError> {
+        RepositoryLock::try_acquire(&self.paths.lock)
+    }
+
+    pub fn create_project(&mut self, id: &str, root: &str) -> Result<(), StateError> {
+        self.connection.execute(
+            "INSERT INTO projects(id, root_path, created_at) VALUES (?1, ?2, ?3)",
+            params![id, root, now_ms()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_workspace(
+        &mut self,
+        id: &str,
+        project_id: &str,
+        path: &str,
+        branch: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.connection.execute("INSERT INTO workspaces(id, project_id, path, branch, base_commit, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project_id, path, branch, base_commit, now_ms()?])?;
+        Ok(())
+    }
+
+    pub fn create_task_revision(
+        &mut self,
+        id: &str,
+        project_id: &str,
+        task_id: &str,
+        revision: &str,
+        spec_bytes: &[u8],
+        policy_revision: &str,
+    ) -> Result<(), StateError> {
+        self.connection.execute("INSERT INTO task_revisions(id, project_id, task_id, revision, spec_bytes, policy_revision, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![id, project_id, task_id, revision, spec_bytes, policy_revision, now_ms()?])?;
+        Ok(())
+    }
+
+    pub fn create_execution(&mut self, record: ExecutionRecord<'_>) -> Result<(), StateError> {
+        self.connection.execute("INSERT INTO executions(id, workspace_id, task_revision_id, status, effective_model, effective_effort, policy_snapshot, code_head, created_at, updated_at) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?8)", params![record.id, record.workspace_id, record.task_revision_id, record.model, record.effort, record.policy, record.code_head, now_ms()?])?;
+        Ok(())
+    }
+
+    pub fn transition_execution(
+        &mut self,
+        id: &str,
+        next: ExecutionStatus,
+    ) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
+        let current: Option<String> = tx
+            .query_row("SELECT status FROM executions WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        transition(
+            "execution",
+            current,
+            next.as_str(),
+            ExecutionStatus::parse,
+            ExecutionStatus::permits,
+        )?;
+        tx.execute(
+            "UPDATE executions SET status=?2, updated_at=?3 WHERE id=?1",
+            params![id, next.as_str(), now_ms()?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_attempt(
+        &mut self,
+        id: &str,
+        execution_id: &str,
+        ordinal: i64,
+    ) -> Result<(), StateError> {
+        self.connection.execute("INSERT INTO attempts(id, execution_id, ordinal, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'running', ?4, ?4)", params![id, execution_id, ordinal, now_ms()?])?;
+        Ok(())
+    }
+
+    pub fn transition_attempt(&mut self, id: &str, next: AttemptStatus) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
+        let current: Option<String> = tx
+            .query_row("SELECT status FROM attempts WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        transition(
+            "attempt",
+            current,
+            next.as_str(),
+            parse_attempt,
+            AttemptStatus::permits,
+        )?;
+        tx.execute(
+            "UPDATE attempts SET status=?2, updated_at=?3 WHERE id=?1",
+            params![id, next.as_str(), now_ms()?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_runtime_session(
+        &mut self,
+        id: &str,
+        execution_id: &str,
+        attempt_id: &str,
+        provider: &str,
+    ) -> Result<(), StateError> {
+        self.connection.execute("INSERT INTO runtime_sessions(id, execution_id, attempt_id, provider, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5)", params![id, execution_id, attempt_id, provider, now_ms()?])?;
+        Ok(())
+    }
+
+    pub fn set_runtime_session_id(
+        &mut self,
+        id: &str,
+        provider_session_id: &str,
+    ) -> Result<(), StateError> {
+        self.connection.execute(
+            "UPDATE runtime_sessions SET provider_session_id=?2, updated_at=?3 WHERE id=?1",
+            params![id, provider_session_id, now_ms()?],
+        )?;
+        ensure_updated("runtime session", self.connection.changes())?;
+        Ok(())
+    }
+
+    pub fn transition_runtime_session(
+        &mut self,
+        id: &str,
+        next: RuntimeStatus,
+    ) -> Result<(), StateError> {
+        transition_row(
+            &mut self.connection,
+            "runtime session",
+            "runtime_sessions",
+            id,
+            next.as_str(),
+            parse_runtime,
+            RuntimeStatus::permits,
+        )?;
+        Ok(())
+    }
+
+    pub fn create_provider_turn(
+        &mut self,
+        id: &str,
+        session_id: &str,
+        ordinal: i64,
+        provider_turn_id: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.connection.execute("INSERT INTO provider_turns(id, runtime_session_id, ordinal, provider_turn_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5)", params![id, session_id, ordinal, provider_turn_id, now_ms()?])?;
+        Ok(())
+    }
+
+    pub fn record_turn_usage(
+        &mut self,
+        id: &str,
+        last: &UsageSnapshot,
+        cumulative: &UsageSnapshot,
+    ) -> Result<(), StateError> {
+        self.connection.execute("UPDATE provider_turns SET last_input_tokens=?2,last_cached_input_tokens=?3,last_output_tokens=?4,last_reasoning_tokens=?5,last_total_tokens=?6,cumulative_input_tokens=?7,cumulative_cached_input_tokens=?8,cumulative_output_tokens=?9,cumulative_reasoning_tokens=?10,cumulative_total_tokens=?11,updated_at=?12 WHERE id=?1", params![id,last.input_tokens,last.cached_input_tokens,last.output_tokens,last.reasoning_tokens,last.total_tokens,cumulative.input_tokens,cumulative.cached_input_tokens,cumulative.output_tokens,cumulative.reasoning_tokens,cumulative.total_tokens,now_ms()?])?;
+        ensure_updated("provider turn", self.connection.changes())?;
+        Ok(())
+    }
+
+    pub fn transition_provider_turn(
+        &mut self,
+        id: &str,
+        next: RuntimeStatus,
+    ) -> Result<(), StateError> {
+        transition_row(
+            &mut self.connection,
+            "provider turn",
+            "provider_turns",
+            id,
+            next.as_str(),
+            parse_runtime,
+            RuntimeStatus::permits,
+        )?;
+        Ok(())
+    }
+
+    pub fn record_validation(&mut self, record: ValidationRecord<'_>) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
+        let bound_revision: Option<String> = tx
+            .query_row(
+                "SELECT task_revision_id FROM executions WHERE id=?1",
+                [record.execution_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if bound_revision.as_deref() != Some(record.task_revision_id) {
+            return Err(StateError::Git(
+                "validation evidence task revision does not match execution".into(),
+            ));
+        }
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT status FROM executions WHERE id=?1",
+                [record.execution_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(exit_code) = record.exit_code
+            && current.as_deref().and_then(ExecutionStatus::parse)
+                != Some(ExecutionStatus::AgentSucceeded)
+        {
+            return Err(StateError::InvalidTransition {
+                entity: "execution",
+                from: current.unwrap_or_else(|| "missing".into()),
+                to: if exit_code == 0 {
+                    "validated"
+                } else {
+                    "validation_failed"
+                }
+                .into(),
+            });
+        }
+        tx.execute("INSERT INTO validation_evidence(id, execution_id, task_revision_id, policy_revision, code_head, command, exit_code, evidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![record.id, record.execution_id, record.task_revision_id, record.policy_revision, record.code_head, record.command, record.exit_code, record.evidence, now_ms()?])?;
+        if let Some(exit_code) = record.exit_code {
+            let status = if exit_code == 0 {
+                "validated"
+            } else {
+                "validation_failed"
+            };
+            tx.execute(
+                "UPDATE executions SET status=?2, updated_at=?3 WHERE id=?1",
+                params![record.execution_id, status, now_ms()?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn execution_status(&self, id: &str) -> Result<Option<ExecutionStatus>, StateError> {
+        let status: Option<String> = self
+            .connection
+            .query_row("SELECT status FROM executions WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(status.as_deref().and_then(ExecutionStatus::parse))
+    }
+
+    /// Read-only record count helper, also useful to confirm transactions left no partial rows.
+    pub fn count(&self, table: &str) -> Result<i64, StateError> {
+        const TABLES: &[&str] = &[
+            "projects",
+            "workspaces",
+            "task_revisions",
+            "executions",
+            "attempts",
+            "runtime_sessions",
+            "provider_turns",
+            "validation_evidence",
+        ];
+        if !TABLES.contains(&table) {
+            return Err(StateError::Git("unsupported state table".into()));
+        }
+        Ok(self
+            .connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?)
+    }
+}
+
+fn transition<T: Copy>(
+    entity: &'static str,
+    current: Option<String>,
+    next_text: &str,
+    parse: fn(&str) -> Option<T>,
+    permits: fn(T, T) -> bool,
+) -> Result<(), StateError> {
+    let from = current.ok_or_else(|| StateError::Git(format!("{entity} does not exist")))?;
+    let old = parse(&from)
+        .ok_or_else(|| StateError::Git(format!("unknown stored {entity} status {from}")))?;
+    let next = parse(next_text)
+        .ok_or_else(|| StateError::Git(format!("unknown requested {entity} status {next_text}")))?;
+    if !permits(old, next) {
+        return Err(StateError::InvalidTransition {
+            entity,
+            from,
+            to: next_text.into(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_updated(entity: &'static str, changed: u64) -> Result<(), StateError> {
+    if changed == 0 {
+        return Err(StateError::Git(format!("{entity} does not exist")));
+    }
+    Ok(())
+}
+fn parse_attempt(s: &str) -> Option<AttemptStatus> {
+    Some(match s {
+        "running" => AttemptStatus::Running,
+        "succeeded" => AttemptStatus::Succeeded,
+        "failed" => AttemptStatus::Failed,
+        "unknown" => AttemptStatus::Unknown,
+        "interrupted" => AttemptStatus::Interrupted,
+        _ => return None,
+    })
+}
+fn parse_runtime(s: &str) -> Option<RuntimeStatus> {
+    Some(match s {
+        "running" => RuntimeStatus::Running,
+        "completed" => RuntimeStatus::Completed,
+        "failed" => RuntimeStatus::Failed,
+        "unknown" => RuntimeStatus::Unknown,
+        "interrupted" => RuntimeStatus::Interrupted,
+        _ => return None,
+    })
+}
+
+fn transition_row<T: Copy>(
+    connection: &mut Connection,
+    entity: &'static str,
+    table: &'static str,
+    id: &str,
+    next: &str,
+    parse: fn(&str) -> Option<T>,
+    permits: fn(T, T) -> bool,
+) -> Result<(), StateError> {
+    let tx = connection.transaction()?;
+    let current: Option<String> = tx
+        .query_row(
+            &format!("SELECT status FROM {table} WHERE id=?1"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    transition(entity, current, next, parse, permits)?;
+    tx.execute(
+        &format!("UPDATE {table} SET status=?2, updated_at=?3 WHERE id=?1"),
+        params![id, next, now_ms()?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate(connection: &mut Connection) -> Result<(), StateError> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(StateError::Git(format!(
+            "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+        )));
+    }
+    if version == 0 {
+        let tx = connection.transaction()?;
+        tx.execute_batch(SCHEMA_V1)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE projects(id TEXT PRIMARY KEY, root_path TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE workspaces(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, branch TEXT, base_commit TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE task_revisions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), task_id TEXT NOT NULL, revision TEXT NOT NULL, spec_bytes BLOB NOT NULL, policy_revision TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(project_id, task_id, revision));
+CREATE TABLE executions(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_revision_id TEXT NOT NULL REFERENCES task_revisions(id), status TEXT NOT NULL CHECK(status IN ('queued','running','agent_succeeded','agent_failed','unknown','interrupted','validated','validation_failed')), effective_model TEXT NOT NULL, effective_effort TEXT NOT NULL, policy_snapshot TEXT NOT NULL, code_head TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE attempts(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id), ordinal INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed','unknown','interrupted')), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(execution_id, ordinal));
+CREATE TABLE runtime_sessions(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id), attempt_id TEXT NOT NULL REFERENCES attempts(id), provider TEXT NOT NULL, provider_session_id TEXT, status TEXT NOT NULL CHECK(status IN ('running','completed','failed','unknown','interrupted')), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE provider_turns(id TEXT PRIMARY KEY, runtime_session_id TEXT NOT NULL REFERENCES runtime_sessions(id), ordinal INTEGER NOT NULL, provider_turn_id TEXT, status TEXT NOT NULL CHECK(status IN ('running','completed','failed','unknown','interrupted')), last_input_tokens INTEGER, last_cached_input_tokens INTEGER, last_output_tokens INTEGER, last_reasoning_tokens INTEGER, last_total_tokens INTEGER, cumulative_input_tokens INTEGER, cumulative_cached_input_tokens INTEGER, cumulative_output_tokens INTEGER, cumulative_reasoning_tokens INTEGER, cumulative_total_tokens INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(runtime_session_id, ordinal));
+CREATE TABLE validation_evidence(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id), task_revision_id TEXT NOT NULL REFERENCES task_revisions(id), policy_revision TEXT NOT NULL, code_head TEXT NOT NULL, command TEXT NOT NULL, exit_code INTEGER, evidence BLOB NOT NULL, created_at INTEGER NOT NULL);
+"#;
+
+fn git_common_dir(repository: &Path) -> Result<PathBuf, StateError> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(repository)
+        .output()
+        .map_err(StateError::Io)?;
+    if !output.status.success() {
+        return Err(StateError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let path = PathBuf::from(raw);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        repository.join(path)
+    };
+    Ok(absolute.canonicalize()?)
+}
+
+fn now_ms() -> Result<i64, StateError> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| StateError::Git(e.to_string()))?
+        .as_millis();
+    i64::try_from(millis).map_err(|e| StateError::Git(e.to_string()))
+}
+
+pub struct RepositoryLock {
+    file: File,
+}
+impl RepositoryLock {
+    fn try_acquire(path: &Path) -> Result<Self, StateError> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: flock operates on a live descriptor owned by `file`; it is released on close.
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result == 0 {
+                return Ok(Self { file });
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Err(StateError::Git(
+                    "Another task is running in this repository; parallel runs are disabled."
+                        .into(),
+                ));
+            }
+            Err(StateError::Io(error))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Err(StateError::UnsupportedPlatform)
+        }
+    }
+}
+impl Drop for RepositoryLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: descriptor remains live until this `File` is dropped.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process::{Child, Stdio},
+        sync::atomic::{AtomicU64, Ordering},
+        thread,
+        time::Duration,
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+        state: RepositoryState,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "orchestrator-state-{}-{unique}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let status = Command::new("git")
+                .args(["init", "-q", "--initial-branch=main"])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let commit = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "fixture",
+                ])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(commit.success());
+            let state = RepositoryState::open(&root).unwrap();
+            Self { root, state }
+        }
+        fn record_chain(&mut self) {
+            self.state
+                .create_project("project-1", self.root.to_str().unwrap())
+                .unwrap();
+            self.state
+                .create_workspace(
+                    "workspace-1",
+                    "project-1",
+                    self.root.to_str().unwrap(),
+                    Some("main"),
+                    None,
+                )
+                .unwrap();
+            self.state
+                .create_task_revision(
+                    "revision-1",
+                    "project-1",
+                    "B1-0002",
+                    "abc123",
+                    b"---\n{}\n---\n",
+                    "policy-7",
+                )
+                .unwrap();
+            self.state
+                .create_execution(ExecutionRecord {
+                    id: "execution-1",
+                    workspace_id: "workspace-1",
+                    task_revision_id: "revision-1",
+                    model: "gpt-6-luna",
+                    effort: "high",
+                    policy: "{\"network\":false}",
+                    code_head: Some("deadbeef"),
+                })
+                .unwrap();
+            self.state
+                .create_attempt("attempt-1", "execution-1", 1)
+                .unwrap();
+            self.state
+                .create_runtime_session("session-1", "execution-1", "attempt-1", "codex")
+                .unwrap();
+            self.state
+                .set_runtime_session_id("session-1", "provider-session-real-id")
+                .unwrap();
+            self.state
+                .create_provider_turn("turn-1", "session-1", 1, Some("provider-turn-real-id"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn linked_records_survive_reopen_and_usage_is_nullable_and_separate() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        fixture
+            .state
+            .record_turn_usage(
+                "turn-1",
+                &UsageSnapshot {
+                    input_tokens: Some(11),
+                    total_tokens: Some(13),
+                    ..Default::default()
+                },
+                &UsageSnapshot {
+                    input_tokens: Some(21),
+                    total_tokens: Some(23),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::AgentSucceeded)
+            .unwrap();
+        fixture
+            .state
+            .record_validation(ValidationRecord {
+                id: "validation-1",
+                execution_id: "execution-1",
+                task_revision_id: "revision-1",
+                policy_revision: "policy-7",
+                code_head: "deadbeef",
+                command: "cargo test",
+                exit_code: Some(0),
+                evidence: b"ok",
+            })
+            .unwrap();
+        assert_eq!(
+            fixture.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::Validated)
+        );
+        let db_path = fixture.state.paths().database.clone();
+        drop(fixture.state);
+        let reopened = RepositoryState::open(&fixture.root).unwrap();
+        assert_eq!(reopened.count("provider_turns").unwrap(), 1);
+        let conn = Connection::open(db_path).unwrap();
+        let usage: (Option<i64>, Option<i64>, Option<i64>) = conn.query_row("SELECT last_input_tokens,cumulative_input_tokens,last_output_tokens FROM provider_turns WHERE id='turn-1'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(usage, (Some(11), Some(21), None));
+    }
+
+    #[test]
+    fn foreign_keys_reject_orphan_records_and_failed_insert_is_atomic() {
+        let fixture = Fixture::new();
+        assert!(fixture.state.connection.execute("INSERT INTO workspaces(id,project_id,path,created_at) VALUES ('orphan','absent','/tmp',1)", []).is_err());
+        assert_eq!(fixture.state.count("workspaces").unwrap(), 0);
+    }
+
+    #[test]
+    fn status_transitions_keep_unknown_interrupted_and_validation_distinct() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        fixture
+            .state
+            .create_execution(ExecutionRecord {
+                id: "execution-2",
+                workspace_id: "workspace-1",
+                task_revision_id: "revision-1",
+                model: "model",
+                effort: "high",
+                policy: "{}",
+                code_head: None,
+            })
+            .unwrap();
+        fixture
+            .state
+            .transition_execution("execution-2", ExecutionStatus::Running)
+            .unwrap();
+        fixture
+            .state
+            .transition_execution("execution-2", ExecutionStatus::AgentSucceeded)
+            .unwrap();
+        assert!(matches!(
+            fixture
+                .state
+                .transition_execution("execution-2", ExecutionStatus::Validated),
+            Err(StateError::InvalidTransition { .. })
+        ));
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Unknown)
+            .unwrap();
+        assert!(matches!(
+            fixture
+                .state
+                .transition_execution("execution-1", ExecutionStatus::Validated),
+            Err(StateError::InvalidTransition { .. })
+        ));
+        assert_eq!(
+            fixture.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::Unknown)
+        );
+        assert_eq!(ExecutionStatus::Interrupted.as_str(), "interrupted");
+    }
+
+    #[test]
+    fn validation_evidence_and_execution_transition_rollback_together() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        fixture
+            .state
+            .create_task_revision(
+                "revision-2",
+                "project-1",
+                "B1-0002",
+                "different",
+                b"new revision",
+                "policy-8",
+            )
+            .unwrap();
+        assert!(
+            fixture
+                .state
+                .record_validation(ValidationRecord {
+                    id: "mismatched",
+                    execution_id: "execution-1",
+                    task_revision_id: "revision-2",
+                    policy_revision: "policy-8",
+                    code_head: "head",
+                    command: "validate",
+                    exit_code: Some(0),
+                    evidence: b"ok",
+                })
+                .is_err()
+        );
+        assert!(
+            fixture
+                .state
+                .record_validation(ValidationRecord {
+                    id: "failed-validation",
+                    execution_id: "execution-1",
+                    task_revision_id: "revision-1",
+                    policy_revision: "policy-7",
+                    code_head: "head",
+                    command: "validate",
+                    exit_code: Some(1),
+                    evidence: b"failure",
+                })
+                .is_err()
+        );
+        assert_eq!(fixture.state.count("validation_evidence").unwrap(), 0);
+        assert_eq!(
+            fixture.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::Running)
+        );
+    }
+
+    #[test]
+    fn migration_is_idempotent_rolls_back_and_rejects_newer_versions() {
+        let fixture = Fixture::new();
+        let db = fixture.state.paths().database.clone();
+        drop(fixture.state);
+        let mut connection = Connection::open(&db).unwrap();
+        migrate(&mut connection).unwrap();
+        migrate(&mut connection).unwrap();
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(
+            migrate(&mut connection)
+                .unwrap_err()
+                .to_string()
+                .contains("newer")
+        );
+
+        let broken = fixture.root.join("broken.sqlite3");
+        let mut connection = Connection::open(broken).unwrap();
+        connection
+            .execute_batch("CREATE TABLE executions(id TEXT);")
+            .unwrap();
+        assert!(migrate(&mut connection).is_err());
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let leftovers: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','workspaces','task_revisions')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((version, leftovers), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktrees_share_database_and_python_flock_excludes_rust() {
+        let fixture = Fixture::new();
+        let second = fixture.root.with_file_name(format!(
+            "{}-linked",
+            fixture.root.file_name().unwrap().to_string_lossy()
+        ));
+        let output = Command::new("git")
+            .args(["worktree", "add", "--detach", "-q"])
+            .arg(&second)
+            .current_dir(&fixture.root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let linked = RepositoryState::open(&second).unwrap();
+        assert_eq!(fixture.state.paths().database, linked.paths().database);
+
+        let script = "import fcntl,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print('ready',flush=True); time.sleep(2)";
+        let mut child = Command::new("python3")
+            .args(["-c", script])
+            .arg(&fixture.state.paths().lock)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_ready(&mut child);
+        assert!(matches!(linked.try_lock(), Err(StateError::Git(_))));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir_all(&second).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_is_held_until_guard_drop_and_lock_file_is_preserved() {
+        let fixture = Fixture::new();
+        let first = fixture.state.try_lock().unwrap();
+        assert!(fixture.state.try_lock().is_err());
+        drop(first);
+        assert!(fixture.state.try_lock().is_ok());
+        assert!(fixture.state.paths().lock.exists());
+    }
+
+    #[cfg(unix)]
+    fn wait_ready(child: &mut Child) {
+        use std::io::BufRead;
+        let mut output = io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
