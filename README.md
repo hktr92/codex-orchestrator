@@ -15,7 +15,7 @@ Prerequisites: Linux/POSIX, Python 3, Git, an authenticated Codex CLI, Rust stab
 ./task.py B0-0001
 ```
 
-Review B0-0001 evidence before continuing with ./task.py next. The runner uses batch worktrees, task-scoped sessions, independent validation and local SQLite telemetry. No automatic push or merge. Run from primary checkout on updated main. B0 is the only queued batch.
+Review B0-0001 evidence before continuing with ./task.py next. The runner uses batch worktrees, task-scoped sessions, independent validation and local SQLite telemetry. The bootstrap runner commits through its worker and verifies the result independently; batch push and draft PR creation are manual until runner-owned publication is implemented. No automatic main push or merge. Run from primary checkout on updated main. B0 is the only queued batch.
 
 - [Product baseline](docs/product/baseline.md)
 - [Feature registry](docs/product/feature-registry.md)

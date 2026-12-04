@@ -27,7 +27,7 @@ From clean updated main, with configured Codex CLI, Python and Rust:
 ./task.py next
 ```
 
-All four tasks share batch/b0 worktree. Review each task and use next only after its gate passes. No changes to task spec while active. If B0-0001 requires an owner decision, stop; revise later specifications on main and sync batch before executing. Each task makes a scoped local commit only after deterministic validation. Human owns push and merge.
+All four tasks share batch/b0 worktree. Review each task and use next only after its gate passes. No changes to task spec while active. If B0-0001 requires an owner decision, stop; revise later specifications on main and sync batch before executing. Each task makes a scoped local commit after its checks, then task.py independently validates the committed result. Owner manually pushes the validated batch branch and creates/reuses a single draft PR until publication automation exists. Human owns review and merge.
 
 ## Exit gate
 
