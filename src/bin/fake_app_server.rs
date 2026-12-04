@@ -28,11 +28,78 @@ fn main() {
             if message.get("id").is_some() && mode == "server-request" {
                 break;
             }
+            if mode == "requests" && message.get("id").is_some() {
+                emit(json!({"method":"fixture/decision-observed","params":{"response":message}}));
+            }
             continue;
         };
         if method == "initialized" {
             if mode == "server-request" {
                 emit(json!({"id":"approval-pending","method":"fixture/approval","params":{}}));
+            } else if mode == "requests" {
+                emit(
+                    json!({"id":"command-1","method":"item/commandExecution/requestApproval","params":{"itemId":"item-c","command":"echo safe","cwd":"/tmp","threadId":"thr_fixture","turnId":"turn_fixture","startedAtMs":1}}),
+                );
+                emit(
+                    json!({"id":"file-1","method":"item/fileChange/requestApproval","params":{"itemId":"item-f","threadId":"thr_fixture","turnId":"turn_fixture","startedAtMs":2}}),
+                );
+                emit(
+                    json!({"id":"input-1","method":"item/tool/requestUserInput","params":{"itemId":"item-i","threadId":"thr_fixture","turnId":"turn_fixture","isBlocking":true,"questions":[{"id":"q1","header":"Choice","question":"Choose","options":[{"label":"A","description":"A"}]}]}}),
+                );
+                emit(
+                    json!({"id":"unknown-1","method":"fixture/unknownRequest","params":{"safe":false}}),
+                );
+            } else if mode == "capabilities" {
+                emit(
+                    json!({"method":"account/rateLimits/updated","params":{"ordinaryUsageAllowed":true,"rateLimits":null}}),
+                );
+            }
+            continue;
+        }
+        if mode == "capabilities" || mode == "incompatible" {
+            let id = message["id"].clone();
+            match method {
+                "model/list" if mode == "incompatible" => {
+                    emit(json!({"id":id,"error":{"code":-32601,"message":"method unavailable"}}))
+                }
+                "model/list" => {
+                    let second = message["params"]["cursor"].as_str() == Some("next");
+                    let model = if second { "model-b" } else { "model-a" };
+                    let next = if second { Value::Null } else { json!("next") };
+                    emit(
+                        json!({"id":id,"result":{"data":[{"id":model,"model":model,"displayName":model,"supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}],"nextCursor":next}}),
+                    );
+                }
+                "account/rateLimits/read" | "account/read" => emit(
+                    json!({"id":id,"error":{"code":-32601,"message":"unsupported in fixture"}}),
+                ),
+                _ => emit(json!({"id":id,"result":{}})),
+            }
+            continue;
+        }
+        if mode == "turn-controls" || mode == "turn-controls-no-terminal" {
+            let id = message["id"].clone();
+            match method {
+                "thread/start" => emit(
+                    json!({"id":id,"result":{"thread":{"id":"thr_fixture"},"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":false}}}),
+                ),
+                "turn/start" => emit(
+                    json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                ),
+                "turn/steer" => emit(
+                    json!({"id":id,"result":{"accepted":true,"expectedTurnId":message["params"]["expectedTurnId"]}}),
+                ),
+                "turn/interrupt" => {
+                    let thread = message["params"]["threadId"].clone();
+                    let turn = message["params"]["turnId"].clone();
+                    emit(json!({"id":id,"result":{}}));
+                    if mode == "turn-controls" {
+                        emit(
+                            json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"interrupted","items":[]}}}),
+                        );
+                    }
+                }
+                _ => emit(json!({"id":id,"result":{}})),
             }
             continue;
         }
@@ -47,8 +114,19 @@ fn main() {
                             .as_str()
                             .unwrap_or("thr_fixture")
                     };
+                    let approval = if mode == "adapter-policy-mismatch" {
+                        json!("never")
+                    } else {
+                        message["params"]["approvalPolicy"].clone()
+                    };
+                    let network = if mode == "adapter-policy-mismatch" {
+                        json!(true)
+                    } else {
+                        message["params"]["config"]["sandbox_workspace_write"]["network_access"]
+                            .clone()
+                    };
                     emit(
-                        json!({"id":id,"result":{"thread":{"id":thread_id},"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":message["params"]["config"]["sandbox_workspace_write"]["network_access"]}}}),
+                        json!({"id":id,"result":{"thread":{"id":thread_id},"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network}}}),
                     );
                 }
                 "thread/read" => emit(

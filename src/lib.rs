@@ -21,6 +21,7 @@ use tokio::{
 };
 
 pub mod codex;
+pub mod controls;
 
 /// Current crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -294,6 +295,17 @@ impl Transport {
         result: Value,
     ) -> Result<(), TransportError> {
         self.send_value(serde_json::json!({"id":id,"result":result}))
+            .await
+    }
+
+    /// Reject an unsupported server request using the JSON-RPC error response envelope.
+    pub async fn respond_server_error(
+        &self,
+        id: Value,
+        code: i64,
+        message: &str,
+    ) -> Result<(), TransportError> {
+        self.send_value(serde_json::json!({"id":id,"error":{"code":code,"message":message}}))
             .await
     }
 

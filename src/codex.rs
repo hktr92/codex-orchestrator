@@ -89,6 +89,14 @@ pub enum TurnStatus {
 }
 
 #[derive(Clone, Debug)]
+pub struct ShutdownOutcome {
+    /// True only when the server acknowledged the interrupt request.
+    pub interrupt_request_accepted: bool,
+    /// Set only after matching turn/completed; None means the terminal outcome is unknown.
+    pub terminal_status: Option<TurnStatus>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TurnResult {
     pub id: TurnId,
     pub status: TurnStatus,
@@ -139,6 +147,7 @@ pub enum RuntimeEvent {
         usage: TokenUsage,
     },
     Completed(TurnResult),
+    ServerRequest(crate::ServerRequest),
     UnknownAdditive {
         method: String,
         raw: Value,
@@ -154,6 +163,7 @@ pub struct CodexAdapter {
     policy: RuntimePolicy,
     thread: Option<ThreadId>,
     active_turn: Option<TurnId>,
+    effective_policy: Option<Value>,
 }
 
 impl CodexAdapter {
@@ -169,11 +179,17 @@ impl CodexAdapter {
             policy,
             thread: None,
             active_turn: None,
+            effective_policy: None,
         })
     }
 
     pub fn thread_id(&self) -> Option<&ThreadId> {
         self.thread.as_ref()
+    }
+
+    /// Opaque server-returned approval and sandbox fields, retained after policy verification.
+    pub fn effective_policy(&self) -> Option<&Value> {
+        self.effective_policy.as_ref()
     }
 
     pub async fn start_thread(&mut self) -> Result<ThreadId, AdapterError> {
@@ -191,6 +207,10 @@ impl CodexAdapter {
         });
         let result = self.transport.request("thread/start", params).await?;
         self.policy.verify(&result)?;
+        self.effective_policy = Some(json!({
+            "approvalPolicy":result.get("approvalPolicy"),
+            "sandbox":result.get("sandbox")
+        }));
         let id = string_at(&result, &["thread", "id"])?;
         let id = ThreadId(id);
         self.thread = Some(id.clone());
@@ -204,6 +224,10 @@ impl CodexAdapter {
             "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
         })).await?;
         self.policy.verify(&result)?;
+        self.effective_policy = Some(json!({
+            "approvalPolicy":result.get("approvalPolicy"),
+            "sandbox":result.get("sandbox")
+        }));
         let actual = string_at(&result, &["thread", "id"])?;
         if actual != thread_id.0 {
             return Err(AdapterError::IdentityMismatch {
@@ -278,12 +302,107 @@ impl CodexAdapter {
         Ok(id)
     }
 
-    /// Maps one queued provider notification. Event queue overload is an explicit transport error.
+    /// Steer only the currently active turn; the server also enforces expectedTurnId.
+    pub async fn steer_active(&self, text: &str) -> Result<(), AdapterError> {
+        let thread = self.thread.as_ref().ok_or_else(|| {
+            AdapterError::Malformed("thread identity required before steering".into())
+        })?;
+        let turn = self
+            .active_turn
+            .as_ref()
+            .ok_or_else(|| AdapterError::Malformed("no active turn to steer".into()))?;
+        if text.trim().is_empty() {
+            return Err(AdapterError::Malformed(
+                "steering input must not be empty".into(),
+            ));
+        }
+        self.transport
+            .request(
+                "turn/steer",
+                json!({
+                    "threadId":thread.0,"expectedTurnId":turn.0,
+                    "input":[{"type":"text","text":text}]
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The response confirms only that interruption was requested. turn/completed confirms its outcome.
+    pub async fn interrupt_active(&self) -> Result<(), AdapterError> {
+        let thread = self.thread.as_ref().ok_or_else(|| {
+            AdapterError::Malformed("thread identity required before interrupt".into())
+        })?;
+        let turn = self
+            .active_turn
+            .as_ref()
+            .ok_or_else(|| AdapterError::Malformed("no active turn to interrupt".into()))?;
+        self.transport
+            .request(
+                "turn/interrupt",
+                json!({"threadId":thread.0,"turnId":turn.0}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Receive notifications and server requests without blocking response correlation.
     pub async fn next_event(&mut self) -> Result<Option<RuntimeEvent>, AdapterError> {
-        let Some(event) = self.transport.events.recv().await else {
-            return Ok(None);
+        tokio::select! {
+            event = self.transport.events.recv() => match event {
+                Some(event) => self.map_event(event).map(Some),
+                None => Ok(None),
+            },
+            request = self.transport.server_requests.recv() => Ok(request.map(RuntimeEvent::ServerRequest)),
+        }
+    }
+
+    /// Answer only a supported request with an explicit caller decision; unsupported methods fail closed.
+    pub async fn answer_server_request(
+        &self,
+        request: crate::ServerRequest,
+        decision: crate::controls::RequestDecision,
+    ) -> Result<(), AdapterError> {
+        let response = match request.method.as_str() {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                let decision = match decision {
+                    crate::controls::RequestDecision::Accept => "accept",
+                    crate::controls::RequestDecision::Decline => "decline",
+                    crate::controls::RequestDecision::Cancel => "cancel",
+                    crate::controls::RequestDecision::UserInput(_) => "cancel",
+                };
+                json!({"decision":decision})
+            }
+            "item/tool/requestUserInput" => match decision {
+                crate::controls::RequestDecision::UserInput(answers) => json!(answers),
+                crate::controls::RequestDecision::Cancel
+                | crate::controls::RequestDecision::Decline => {
+                    self.transport
+                        .respond_server_error(request.id, -32800, "user input cancelled by client")
+                        .await?;
+                    return Ok(());
+                }
+                crate::controls::RequestDecision::Accept => {
+                    return Err(AdapterError::Malformed(
+                        "user input requires explicit answers".into(),
+                    ));
+                }
+            },
+            _ => {
+                self.transport
+                    .respond_server_error(
+                        request.id,
+                        -32601,
+                        "unsupported server request; denied by client",
+                    )
+                    .await?;
+                return Ok(());
+            }
         };
-        self.map_event(event).map(Some)
+        self.transport
+            .respond_server_request(request.id, response)
+            .await?;
+        Ok(())
     }
 
     fn map_event(&mut self, event: WireEvent) -> Result<RuntimeEvent, AdapterError> {
@@ -392,8 +511,55 @@ impl CodexAdapter {
         }
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) -> ShutdownOutcome {
+        let mut outcome = ShutdownOutcome {
+            interrupt_request_accepted: false,
+            terminal_status: None,
+        };
+        if let (Some(thread), Some(turn)) = (&self.thread, &self.active_turn) {
+            let thread_id = thread.0.clone();
+            let turn_id = turn.0.clone();
+            outcome.interrupt_request_accepted = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    self.transport.request(
+                        "turn/interrupt",
+                        json!({"threadId":thread_id,"turnId":turn_id}),
+                    ),
+                )
+                .await,
+                Ok(Ok(_))
+            );
+            outcome.terminal_status = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(event) = self.transport.events.recv().await {
+                    if event.method == "turn/completed"
+                        && event.params.get("threadId").and_then(Value::as_str)
+                            == Some(thread_id.as_str())
+                        && event.params.pointer("/turn/id").and_then(Value::as_str)
+                            == Some(turn_id.as_str())
+                    {
+                        let status = event
+                            .params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        return Some(match status {
+                            "completed" => TurnStatus::Completed,
+                            "failed" => TurnStatus::Failed,
+                            "interrupted" => TurnStatus::Interrupted,
+                            "inProgress" => TurnStatus::InProgress,
+                            other => TurnStatus::Unknown(other.to_owned()),
+                        });
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+        }
         self.transport.shutdown().await;
+        outcome
     }
 }
 

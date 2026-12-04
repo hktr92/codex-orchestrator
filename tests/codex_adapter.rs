@@ -37,6 +37,10 @@ async fn starts_reads_and_resumes_the_explicit_same_thread_under_both_policies()
         let thread = adapter.start_thread().await.unwrap();
         assert_eq!(thread, ThreadId("thr_fixture".into()));
         assert_eq!(
+            adapter.effective_policy().unwrap()["sandbox"]["networkAccess"],
+            network
+        );
+        assert_eq!(
             adapter.read_thread(&thread).await.unwrap()["thread"]["id"],
             thread.0
         );
@@ -47,6 +51,13 @@ async fn starts_reads_and_resumes_the_explicit_same_thread_under_both_policies()
             .unwrap();
         resumed.resume_thread(thread.clone()).await.unwrap();
         assert_eq!(resumed.thread_id(), Some(&thread));
+        assert_eq!(
+            resumed.effective_policy().unwrap()["approvalPolicy"],
+            match mode {
+                ApprovalMode::Interactive => "on-request",
+                ApprovalMode::Unattended => "never",
+            }
+        );
         resumed.shutdown().await;
     }
 }
@@ -140,4 +151,68 @@ async fn failed_and_interrupted_are_distinct_and_uncertain_start_is_not_replayed
     ));
     assert_eq!(adapter.thread_id().unwrap().0, "thr_fixture");
     adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn steers_and_interrupts_only_the_active_correlated_turn() {
+    let mut adapter = CodexAdapter::connect(
+        config("turn-controls"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    let turn = adapter.start_turn("initial", None, None).await.unwrap();
+    assert!(adapter.start_turn("overlap", None, None).await.is_err());
+    adapter.steer_active("continue with detail").await.unwrap();
+    adapter.interrupt_active().await.unwrap();
+    let event = adapter.next_event().await.unwrap().unwrap();
+    let RuntimeEvent::Completed(result) = event else {
+        panic!("expected terminal interruption event");
+    };
+    assert_eq!(result.id, turn);
+    assert_eq!(result.status, TurnStatus::Interrupted);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn refuses_a_known_effective_policy_mismatch() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-policy-mismatch"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        adapter.start_thread().await,
+        Err(AdapterError::PolicyConflict(_))
+    ));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_reports_interrupt_ack_separately_from_terminal_evidence() {
+    let mut adapter = CodexAdapter::connect(
+        config("turn-controls"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    adapter.start_turn("initial", None, None).await.unwrap();
+    let outcome = adapter.shutdown().await;
+    assert!(outcome.interrupt_request_accepted);
+    assert_eq!(outcome.terminal_status, Some(TurnStatus::Interrupted));
+
+    let mut adapter = CodexAdapter::connect(
+        config("turn-controls-no-terminal"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    adapter.start_turn("initial", None, None).await.unwrap();
+    let outcome = adapter.shutdown().await;
+    assert!(outcome.interrupt_request_accepted);
+    assert_eq!(outcome.terminal_status, None);
 }
