@@ -384,9 +384,14 @@ impl CodexAdapter {
         }
         self.thread = Some(thread_id);
         if result.pointer("/thread/status/type").and_then(Value::as_str) != Some("idle")
-            || result.pointer("/thread/turns").and_then(Value::as_array).is_some_and(|turns| {
-                turns.iter().any(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
-            })
+            || result
+                .pointer("/thread/turns")
+                .and_then(Value::as_array)
+                .is_some_and(|turns| {
+                    turns.iter().any(|turn| {
+                        turn.get("status").and_then(Value::as_str) == Some("inProgress")
+                    })
+                })
         {
             return Err(AdapterError::UnknownOutcome(
                 "resumed thread is not confirmed idle; reconcile before starting another turn".into(),
@@ -859,10 +864,55 @@ impl CodexAdapter {
                     raw: p.clone(),
                 })
             }
+            "thread/settings/updated" => {
+                let settings = p.get("threadSettings").unwrap_or(&Value::Null);
+                let effective = json!({
+                    "approvalPolicy": settings.get("approvalPolicy"),
+                    "cwd": settings.get("cwd"),
+                    "sandbox": settings.get("sandboxPolicy"),
+                });
+                if thread.is_none() || thread != self.thread {
+                    self.uncertain = true;
+                    self.unresolved_protocol = true;
+                    return Err(AdapterError::Malformed(
+                        "thread settings update has no matching thread identity".into(),
+                    ));
+                }
+                if let Err(error) = self.policy.verify(&effective) {
+                    self.uncertain = true;
+                    self.unresolved_protocol = true;
+                    return Err(error);
+                }
+                self.effective_policy = Some(effective);
+                Ok(RuntimeEvent::Metadata {
+                    method: event.method,
+                    thread_id: thread,
+                    turn_id: turn,
+                    raw: p.clone(),
+                })
+            }
+            "thread/status/changed" => {
+                let status = p.pointer("/status/type").and_then(Value::as_str);
+                if thread.is_none()
+                    || thread != self.thread
+                    || !matches!(status, Some("idle" | "active"))
+                {
+                    self.uncertain = true;
+                    self.unresolved_protocol = true;
+                    return Err(AdapterError::UnknownOutcome(
+                        "thread status update is unresolved or invalid".into(),
+                    ));
+                }
+                // A status notification is not a turn completion or an admission to start a new turn.
+                Ok(RuntimeEvent::Metadata {
+                    method: event.method,
+                    thread_id: thread,
+                    turn_id: turn,
+                    raw: p.clone(),
+                })
+            }
             // Known informational notifications from the audited 0.173.0 schema.
-            // These do not independently establish a terminal result or change policy.
-            "thread/status/changed"
-            | "turn/diff/updated"
+            "turn/diff/updated"
             | "turn/plan/updated"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/summaryPartAdded"

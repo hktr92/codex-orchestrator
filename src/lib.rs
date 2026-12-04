@@ -635,7 +635,16 @@ async fn fail_transport(
     pending: &Pending,
     failure: TransportError,
 ) {
-    fatal.send_replace(Some(failure.clone()));
+    // Retain the first terminal cause even if both I/O tasks fail.
+    fatal.send_if_modified(|current| {
+        if current.is_some() {
+            false
+        } else {
+            *current = Some(failure.clone());
+            true
+        }
+    });
+    let failure = fatal.borrow().clone().unwrap_or(failure);
     let mut pending = pending.lock().expect("pending map poisoned");
     for (_, sender) in pending.drain() {
         let _ = sender.send(Err(failure.clone()));

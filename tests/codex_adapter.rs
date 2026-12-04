@@ -347,7 +347,9 @@ async fn unattended_policy_overrides_permissive_decisions_and_correlates_request
     let mut tampered = command.clone();
     tampered.params["command"] = json!("different command");
     assert!(matches!(
-        adapter.answer_server_request(tampered, RequestDecision::Accept).await,
+        adapter
+            .answer_server_request(tampered, RequestDecision::Accept)
+            .await,
         Err(AdapterError::Malformed(_))
     ));
     adapter
@@ -513,7 +515,7 @@ async fn known_informational_events_do_not_poison_a_completed_turn() {
             _ => {}
         }
     }
-    assert_eq!(observed, 8);
+    assert_eq!(observed, 9);
     adapter.start_turn("next", None, None).await.unwrap();
     adapter.shutdown().await;
 }
@@ -573,4 +575,26 @@ async fn dropping_a_sent_start_future_does_not_unlock_the_adapter() {
     ));
     adapter.shutdown().await;
     std::fs::remove_dir_all(workspace).unwrap();
+}
+
+#[tokio::test]
+async fn effective_settings_change_must_preserve_policy() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-settings-conflict"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter.start_thread().await.unwrap();
+    adapter.start_turn("prompt", None, None).await.unwrap();
+    let result = loop {
+        match adapter.next_event().await {
+            Ok(Some(RuntimeEvent::Completed(_))) => panic!("policy mismatch was ignored"),
+            Ok(Some(_)) => {}
+            other => break other,
+        }
+    };
+    assert!(matches!(result, Err(AdapterError::PolicyConflict(_))));
+    assert!(adapter.start_turn("must not start", None, None).await.is_err());
+    adapter.shutdown().await;
 }

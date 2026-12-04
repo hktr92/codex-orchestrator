@@ -217,7 +217,11 @@ fn main() {
                     } else {
                         json!([cwd])
                     };
-                    let thread_status = if mode == "adapter-resume-active" { json!({"type":"active","activeFlags":[]}) } else { json!({"type":"idle"}) };
+                    let thread_status = if mode == "adapter-resume-active" {
+                        json!({"type":"active","activeFlags":[]})
+                    } else {
+                        json!({"type":"idle"})
+                    };
                     let mut result = json!({"thread":{"id":thread_id,"status":thread_status,"turns":[]},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
                     if mode == "adapter-policy-missing" {
                         result.as_object_mut().unwrap().remove("cwd");
@@ -229,8 +233,10 @@ fn main() {
                 ),
                 "turn/start" => {
                     if mode == "adapter-cancel-start" {
-                        // Signal receipt through the filesystem, then deliberately withhold the reply.
-                        std::fs::write(message["params"]["cwd"].as_str().unwrap_or(".").to_owned() + "/turn-received", b"1").unwrap();
+                        // Signal receipt through the disposable fixture, then withhold the reply.
+                        let cwd = message["params"]["cwd"].as_str().unwrap();
+                        std::fs::write(std::path::Path::new(cwd).join("turn-received"), b"1")
+                            .unwrap();
                         continue;
                     }
                     if mode == "adapter-disconnect" {
@@ -268,9 +274,22 @@ fn main() {
                         "completed"
                     };
                     if mode == "adapter-normal-events" {
-                        for method in ["thread/status/changed", "turn/diff/updated", "turn/plan/updated", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress"] {
+                        emit(json!({"method":"thread/status/changed","params":{"threadId":thread_id,"status":{"type":"active","activeFlags":[]}}}));
+                        emit(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":message["params"]["approvalPolicy"],"cwd":message["params"]["cwd"],"sandboxPolicy":message["params"]["sandboxPolicy"]}}}));
+                        for method in [
+                            "turn/diff/updated",
+                            "turn/plan/updated",
+                            "item/reasoning/summaryTextDelta",
+                            "item/reasoning/summaryPartAdded",
+                            "item/reasoning/textDelta",
+                            "item/fileChange/outputDelta",
+                            "item/mcpToolCall/progress",
+                        ] {
                             emit(json!({"method":method,"params":{"threadId":thread_id,"turnId":"turn_fixture"}}));
                         }
+                    }
+                    if mode == "adapter-settings-conflict" {
+                        emit(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":"never","cwd":message["params"]["cwd"],"sandboxPolicy":{"type":"dangerFullAccess"}}}}));
                     }
                     if mode == "adapter-lifecycle" {
                         emit(
