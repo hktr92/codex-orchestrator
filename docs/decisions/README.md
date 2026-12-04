@@ -1,6 +1,6 @@
 # Approved architecture decisions
 
-Owner approved D1–D12 with D10 amended to require Fiscally migration rather than dual-format compatibility. The decisions below govern v0.1. Proposed implementation details remain subject to task-level research and owner review.
+Owner approved D1–D12 with D10 amended to require Fiscally migration rather than dual-format compatibility. The decisions below govern v0.1. [B0 owner review (R1–R7)](B0-owner-review.md) is approved and refines D2, D8, D11 and D12; its decisions supersede unresolved proposals in the B0-0001 research record. Other proposed implementation details remain subject to task-level research and owner review.
 
 B0's researched runtime-client choice is recorded separately in [B0-runtime-client.md](B0-runtime-client.md); it refines D2/D11 for implementation and does not amend the approved decisions.
 
@@ -34,7 +34,7 @@ No orchestration LLM. Bounded policy decisions based on runtime events, outcomes
 
 ## D8 — Explicit integration
 
-Amended by owner after B0-0001: the runner publishes batch branches and creates/reuses one draft PR per batch; workers make scoped local task commits after their checks, then the runner independently validates the exact committed result before publishing each successful task. Push a new batch branch on worktree creation; if it has no commits ahead of the base, defer PR creation until the first validated commit. Never push directly to main, force-push, automatically mark ready, approve or merge. Human review and merge remain mandatory. Preserve validated ancestry or explicitly revalidate. Publication failure is distinct from task validation failure; retry publication without re-running the model. Until runner publication is implemented, the owner executes these Git/GitHub operations manually.
+Amended by owner after B0-0001: the runner publishes batch branches and creates/reuses one draft PR per batch; the bootstrap Python worker makes scoped local task commits after its checks. In the Rust runner, the host owns staging and commits (R4), in addition to push and PR management. In either case independently validate the exact committed result before publishing each successful task. Push a new batch branch on worktree creation; if it has no commits ahead of the base, defer PR creation until the first validated commit. Never push directly to main, force-push, automatically mark ready, approve or merge. Human review and merge remain mandatory. Preserve validated ancestry or explicitly revalidate. Publication failure is distinct from task validation failure; retry publication without re-running the model. Until runner publication is implemented, the owner executes these Git/GitHub operations manually.
 
 ## D9 — Self-hosting
 
@@ -46,7 +46,7 @@ EPS task.py is the refined behavioral baseline. Fiscally task.py is a prototype,
 
 ## D11 — Runtime transport
 
-Codex App Server subprocess, JSON-RPC over stdio. No daemon or remote runtime service for v0.1. Inspect upstream client before selecting implementation.
+Codex App Server subprocess, JSON-RPC over stdio. No daemon or remote runtime service for v0.1. B0 owner review R1/R2 confirms a minimal external Rust JSONL client using Tokio, Serde/serde_json and tracing, not SDK bridges or upstream internal crates. Apply R3/R5/R6/R7 for explicit sandbox/approvals, compatibility checks, transport safety and owner-only live smoke.
 
 ## D12 — Validation evidence
 

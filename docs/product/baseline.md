@@ -11,9 +11,9 @@ The orchestrator coordinates existing coding agents. It has no orchestration LLM
 - Persist execution, session, attempt, turn, validation evidence and usage. Recover explicitly scoped sessions or continue in a new one.
 - Distinguish agent completion, validated result, integration and human acceptance.
 - Track specification and policy revisions; detect changed specs and stale evidence.
-- Support structured outcomes, bounded recovery, adaptive effort, resource-aware scheduling and human intervention.
+- Support structured outcomes, bounded recovery, adaptive effort, resource-aware scheduling and human intervention, with explicit interactive/unattended sandbox and approval policy. Network access is opt-in.
 - Report actual usage, time and outcomes; unknown is not zero. Measure resources per accepted task.
-- Publish validated batch commits and create/reuse one draft PR per batch; human review and merge remain explicit.
+- Rust host runner owns scoped task commits, independent validation of exact commits, batch push and draft PR creation/reuse; human review and merge remain explicit. Bootstrap Python worker commits are unchanged.
 - Self-host after B2, then migrate and dogfood in Fiscally.
 
 EPS is the refined runner baseline. Fiscally's old runner is a prototype; migrate active tasks into the new canonical format and preserve docs/issues/ as archive. No separate compatibility parser is required. Both existing checkout and batch worktree remain approved workspace modes. Project-specific preflight/validation remain in project configuration or scripts.
