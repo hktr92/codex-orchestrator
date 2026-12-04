@@ -36,6 +36,57 @@ fn main() {
             }
             continue;
         }
+        if mode.starts_with("adapter") {
+            let id = message["id"].clone();
+            match method {
+                "thread/start" | "thread/resume" => {
+                    let thread_id = if mode == "adapter-mismatch" {
+                        "thr_wrong"
+                    } else {
+                        message["params"]["threadId"]
+                            .as_str()
+                            .unwrap_or("thr_fixture")
+                    };
+                    emit(
+                        json!({"id":id,"result":{"thread":{"id":thread_id},"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":message["params"]["config"]["sandbox_workspace_write"]["network_access"]}}}),
+                    );
+                }
+                "thread/read" => emit(
+                    json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"]},"turns":[]}}),
+                ),
+                "turn/start" => {
+                    if mode == "adapter-disconnect" {
+                        break;
+                    }
+                    let thread_id = message["params"]["threadId"].clone();
+                    emit(
+                        json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                    );
+                    emit(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":"turn_fixture","delta":"synthetic"}}),
+                    );
+                    let usage = json!({"last":{"inputTokens":10,"outputTokens":3},"total":{"inputTokens":10,"cachedInputTokens":0,"outputTokens":3,"reasoningOutputTokens":0,"totalTokens":13}});
+                    emit(
+                        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":"turn_fixture","tokenUsage":usage}}),
+                    );
+                    emit(
+                        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":"turn_fixture","tokenUsage":usage}}),
+                    );
+                    let status = if mode == "adapter-failed" {
+                        "failed"
+                    } else if mode == "adapter-interrupted" {
+                        "interrupted"
+                    } else {
+                        "completed"
+                    };
+                    emit(
+                        json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":"turn_fixture","status":status,"items":[]}}}),
+                    );
+                }
+                _ => emit(json!({"id":id,"result":{}})),
+            }
+            continue;
+        }
         if mode == "frames" {
             let mut stdout = io::stdout().lock();
             let response =
