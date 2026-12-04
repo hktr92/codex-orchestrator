@@ -289,7 +289,10 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             match terminal.status {
                 codex_orchestrator::codex::TurnStatus::Completed if input_blocked => {
-                    return Err(Box::new(ExitSignal(5, "turn completed but required user input was cancelled".into())));
+                    return Err(Box::new(ExitSignal(
+                        5,
+                        "turn completed but required user input was cancelled".into(),
+                    )));
                 }
                 codex_orchestrator::codex::TurnStatus::Completed => {}
                 codex_orchestrator::codex::TurnStatus::Interrupted => {

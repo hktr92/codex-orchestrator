@@ -595,7 +595,12 @@ async fn effective_settings_change_must_preserve_policy() {
         }
     };
     assert!(matches!(result, Err(AdapterError::PolicyConflict(_))));
-    assert!(adapter.start_turn("must not start", None, None).await.is_err());
+    assert!(
+        adapter
+            .start_turn("must not start", None, None)
+            .await
+            .is_err()
+    );
     adapter.shutdown().await;
 }
 
@@ -616,7 +621,8 @@ async fn resumed_turn_ignores_only_known_historical_notifications() {
             method,
             thread_id,
             turn_id,
-        } = event else {
+        } = event
+        else {
             panic!("expected historical notification");
         };
         assert_eq!(method, expected);
@@ -666,6 +672,11 @@ async fn resumed_turn_does_not_ignore_unknown_turn_identity() {
         Err(AdapterError::IdentityMismatch { expected, actual })
             if expected == active.0 && actual == "turn_unknown"
     ));
-    assert!(adapter.start_turn("must not overlap", None, None).await.is_err());
+    assert!(
+        adapter
+            .start_turn("must not overlap", None, None)
+            .await
+            .is_err()
+    );
     adapter.shutdown().await;
 }

@@ -393,7 +393,10 @@ impl CodexAdapter {
             });
         }
         self.thread = Some(thread_id);
-        if result.pointer("/thread/status/type").and_then(Value::as_str) != Some("idle")
+        if result
+            .pointer("/thread/status/type")
+            .and_then(Value::as_str)
+            != Some("idle")
             || result
                 .pointer("/thread/turns")
                 .and_then(Value::as_array)
@@ -404,7 +407,8 @@ impl CodexAdapter {
                 })
         {
             return Err(AdapterError::UnknownOutcome(
-                "resumed thread is not confirmed idle; reconcile before starting another turn".into(),
+                "resumed thread is not confirmed idle; reconcile before starting another turn"
+                    .into(),
             ));
         }
         let turns = result
@@ -616,7 +620,9 @@ impl CodexAdapter {
     ) -> Result<(), AdapterError> {
         let key = request.id.to_string();
         let original = self.pending_server_requests.get(&key).ok_or_else(|| {
-            AdapterError::Malformed("server request is fabricated, stale, or already answered".into())
+            AdapterError::Malformed(
+                "server request is fabricated, stale, or already answered".into(),
+            )
         })?;
         if original.method != request.method || original.params != request.params {
             return Err(AdapterError::Malformed(

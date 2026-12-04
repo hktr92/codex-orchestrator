@@ -222,7 +222,10 @@ fn main() {
                     } else {
                         json!({"type":"idle"})
                     };
-                    let history = if matches!(mode.as_str(), "adapter-resume-history" | "adapter-resume-foreign") {
+                    let history = if matches!(
+                        mode.as_str(),
+                        "adapter-resume-history" | "adapter-resume-foreign"
+                    ) {
                         json!([{"id":"turn_old","status":"completed","items":[]}])
                     } else {
                         json!([])
@@ -261,15 +264,24 @@ fn main() {
                     emit(
                         json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
                     );
-                    if matches!(mode.as_str(), "adapter-resume-history" | "adapter-resume-foreign") {
+                    if matches!(
+                        mode.as_str(),
+                        "adapter-resume-history" | "adapter-resume-foreign"
+                    ) {
                         let historical_id = if mode == "adapter-resume-foreign" {
                             "turn_unknown"
                         } else {
                             "turn_old"
                         };
-                        emit(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":historical_id,"tokenUsage":{"last":{"inputTokens":100},"total":{"inputTokens":100}}}}));
-                        emit(json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":historical_id,"status":"completed","items":[]}}}));
-                        emit(json!({"method":"thread/goal/cleared","params":{"threadId":thread_id}}));
+                        emit(
+                            json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":historical_id,"tokenUsage":{"last":{"inputTokens":100},"total":{"inputTokens":100}}}}),
+                        );
+                        emit(
+                            json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":historical_id,"status":"completed","items":[]}}}),
+                        );
+                        emit(
+                            json!({"method":"thread/goal/cleared","params":{"threadId":thread_id}}),
+                        );
                     }
                     emit(
                         json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":"turn_fixture","delta":"synthetic"}}),
@@ -289,8 +301,12 @@ fn main() {
                         "completed"
                     };
                     if mode == "adapter-normal-events" {
-                        emit(json!({"method":"thread/status/changed","params":{"threadId":thread_id,"status":{"type":"active","activeFlags":[]}}}));
-                        emit(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":message["params"]["approvalPolicy"],"cwd":message["params"]["cwd"],"sandboxPolicy":message["params"]["sandboxPolicy"]}}}));
+                        emit(
+                            json!({"method":"thread/status/changed","params":{"threadId":thread_id,"status":{"type":"active","activeFlags":[]}}}),
+                        );
+                        emit(
+                            json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":message["params"]["approvalPolicy"],"cwd":message["params"]["cwd"],"sandboxPolicy":message["params"]["sandboxPolicy"]}}}),
+                        );
                         for method in [
                             "turn/diff/updated",
                             "turn/plan/updated",
@@ -300,11 +316,15 @@ fn main() {
                             "item/fileChange/outputDelta",
                             "item/mcpToolCall/progress",
                         ] {
-                            emit(json!({"method":method,"params":{"threadId":thread_id,"turnId":"turn_fixture"}}));
+                            emit(
+                                json!({"method":method,"params":{"threadId":thread_id,"turnId":"turn_fixture"}}),
+                            );
                         }
                     }
                     if mode == "adapter-settings-conflict" {
-                        emit(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":"never","cwd":message["params"]["cwd"],"sandboxPolicy":{"type":"dangerFullAccess"}}}}));
+                        emit(
+                            json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":"never","cwd":message["params"]["cwd"],"sandboxPolicy":{"type":"dangerFullAccess"}}}}),
+                        );
                     }
                     if mode == "adapter-lifecycle" {
                         emit(
