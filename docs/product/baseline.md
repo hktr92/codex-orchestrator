@@ -1,25 +1,22 @@
 # Product baseline v0.1
 
-Status: agreed direction; detailed planning pending.
+Status: approved direction; see [roadmap](roadmap.md), [feature registry](feature-registry.md), and [decisions](../decisions/README.md).
 
-The orchestrator coordinates existing coding agents. It does not contain its own LLM. Human-approved, versioned task specifications are canonical. Task selection, dependency handling, retry policy, resource limits and validation are deterministic and auditable.
+The orchestrator coordinates existing coding agents. It has no orchestration LLM. Human-approved versioned specifications are canonical; scheduling, policies, resource decisions and independent validation are deterministic and auditable.
 
-## MVP direction
+## MVP
 
-- Replace the EPS Python runner with a Rust executable using Codex App Server.
-- Discover tasks, check dependencies, prepare worktrees and run preflight before model spend.
-- Persist task executions, agent sessions, attempts, validation evidence and usage telemetry.
-- Resume a known session or start a new one against existing workspace state; never resume global last.
-- Independently validate the exact result; distinguish validated, integrated and accepted.
-- Record specification and policy revisions; detect changed specs explicitly.
-- Use structured agent outcomes with bounded recovery, adaptive effort and usage-aware scheduling.
-- Expose human approval and intervention; pause on missing inputs or exhausted resources.
-- Report time, usage, outcomes and validation evidence; unknown values are not zero.
+- Replace refined EPS Python runner with a headless Rust executable using Codex App Server.
+- Discover canonical tasks, check dependencies, prepare local workspaces and run preflight before model spend.
+- Persist execution, session, attempt, turn, validation evidence and usage. Recover explicitly scoped sessions or continue in a new one.
+- Distinguish agent completion, validated result, integration and human acceptance.
+- Track specification and policy revisions; detect changed specs and stale evidence.
+- Support structured outcomes, bounded recovery, adaptive effort, resource-aware scheduling and human intervention.
+- Report actual usage, time and outcomes; unknown is not zero. Measure resources per accepted task.
+- Self-host after B2, then migrate and dogfood in Fiscally.
 
-Initial user: this repository, then Fiscally. Keep sequential execution initially. Measure resources per accepted task, not only per attempt.
+EPS is the refined runner baseline. Fiscally's old runner is a prototype; migrate active tasks into the new canonical format and preserve docs/issues/ as archive. No separate compatibility parser is required. Both existing checkout and batch worktree remain approved workspace modes. Project-specific preflight/validation remain in project configuration or scripts.
 
 ## Deferred
 
-Additional agents (Claude, Devin, Gemini), cross-agent routing/review, concurrent execution, batch PR automation, advanced benchmarking, TUI/desktop, multi-project, distributed execution and cloud hosting. No automatic main merge or nested agent swarms.
-
-Working title is provisional. Feature priorities and implementation milestones will be refined during planning.
+Additional runtimes, cross-agent routing/review, concurrent execution, batch PR automation, advanced benchmarking, TUI/desktop, multi-project, distributed execution and cloud hosting. No automatic main merge or nested agent swarms. Working title is provisional.

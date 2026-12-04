@@ -1,15 +1,17 @@
 # Architecture baseline
 
-Status: direction approved, contracts pending protocol spike and runner audit.
+Status: D1–D12 approved, detailed runtime contracts pending B0 evidence. See [decisions](../decisions/README.md).
 
-Start with a single Rust crate exposing a library and binary. Headless-first. Proposed stack: Tokio, Clap, Serde, SQLite, TOML configuration, Markdown specifications, tracing, Git CLI, JSON-RPC over stdio to Codex App Server. No dependencies are selected or installed by this bootstrap.
+One Rust crate, library and binary, headless-first. Proposed stack: Tokio, Clap, Serde, SQLite, TOML configuration, Markdown specifications, tracing, Git CLI, JSON-RPC over stdio to Codex App Server. Dependency choices are confirmed by B0 research. Do not introduce placeholder modules or abstractions before needed.
 
-Logical responsibilities: task registry and DAG, scheduler, policy, execution/session lifecycle, workspace, validation, persistence and telemetry. Define concrete modules as tasks require them; no empty abstraction layers.
+Engine owns task registry/DAG, scheduling, policies, workspace, validation, persistent execution and telemetry. Provider adapter owns protocol and runtime capabilities. No separate LLM or general plugin framework.
 
-The engine owns task state, policies, evidence and resource decisions. An agent adapter owns runtime-specific protocol and capabilities. Codex is first; refine a vendor-neutral contract with evidence from a second runtime instead of anticipating every provider.
+Project and workspace are distinct: a project has canonical specs and policies; a workspace is a concrete local checkout or batch worktree with stable identity, path, branch/base and Git context. An execution binds to a workspace; sessions are scoped to execution/workspace and never selected globally. The future TUI/desktop may consume the same engine concepts; no UI dependencies now.
 
-Separate task, execution, session, attempt and provider turn. Persist state and reconcile against Git and the runtime after interruption. A completed agent turn does not prove a task is complete. Validation is independent and tied to the exact code/specification revision. Human acceptance and integration are separate.
+Separate task, execution, session, attempt and provider turn. Persist transactionally in repository-scoped SQLite under Git common dir. Reconcile against Git/runtime after interruption; never destroy uncommitted changes. Validation evidence binds exact code, task revision and effective validation policy; integration and acceptance are separate.
 
-Sequential worktree execution first; no automatic push/merge. Treat approvals as explicit; never silently elevate permissions or consume paid/reset resources. Distinguish model token telemetry, API-equivalent estimates and actual subscription usage. Bound retries, detect no-progress and stop on environmental blockers.
+Sequential local execution. No automatic push/merge or permission elevation. Bounded retries; pause on missing inputs/resources. Distinguish tokens from quota and API-equivalent cost. No paid/reset automation.
 
-App Server protocol availability and event semantics must be verified against an installed version before implementation. Generate version-specific schemas and test against a fake runtime as part of the future spike.
+One canonical task format derived from EPS. Fiscally migrates rather than retaining prototype task discovery. Archive docs/issues/, preserve IDs/provenance, do not claim historical validation without evidence. Existing checkout and batch worktree supported through generic configuration.
+
+App Server is subprocess stdio. Verify installed protocol, generate version-specific schemas if supported, document experimental capabilities, use fake runtime tests. Real model smoke is owner-run outside implementation worker; no nested Codex.
