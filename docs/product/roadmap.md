@@ -59,7 +59,7 @@ Exit gate: Approved migration in Fiscally repository, archive docs/issues/, actu
 
 ## Invariants across batches
 
-- Human approves batch specification, reviews and merges preserving ancestry. Runner-owned batch push and draft PR creation/reuse; publish only validated task commits after initial branch setup. No automatic main push/merge, force-push or nested agent calls from workers. Python publication remains manual until implemented; Python worker commits are unchanged, whereas Rust owns task commits (R4).
+- Human approves batch specification, reviews and merges preserving ancestry. Runner-owned batch push and draft PR creation/reuse; publish only validated task commits after initial branch setup. No automatic main push/merge, force-push or nested agent calls from workers. Python now owns task commits and validated pushes; initial branch publication and draft PR creation remain manual until Rust publication (R4).
 - Canonical format follows EPS task specifications, evolved deliberately; Fiscally docs/issues/ becomes archive. No parallel legacy parsers or mandatory support for its prototype CLI.
 - Keep workspace identity separate from project and session. Support both approved local strategies by release; no UI-specific architecture in engine.
 - Record exact evidence and unknowns. Keep fallback runner usable, migrate state explicitly and do not let Python and Rust execute concurrently.

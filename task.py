@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bootstrap Codex dispatcher, imported from the EPS task.py workflow.
-Local state only. No automatic push/merge; no global session resume.
+Local state and validated batch publication. No automatic merge; no global session resume.
 """
 import argparse
 import csv
@@ -23,8 +23,8 @@ EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max'}
 PREAMBLE = ('You are already inside the worker launched by task.py. Execute this task directly. '
             'Do not invoke task.py, Codex or nested agents. Read AGENTS.md and the relevant approved project documentation. '
             'Use isolated test fixtures; do not modify unrelated environments or credentials. '
-            'Preserve user edits. Do not push or merge. Make a scoped local task commit only '
-            'after validation, or leave changes uncommitted with an explicit blocker.\n\n')
+            'Preserve user edits. Do not stage, commit, push or merge; the host runner owns Git operations. '
+            'Leave task changes in the worktree, report checks and blockers, and do not edit the active task specification.\n\n')
 
 
 def git(*args):
@@ -75,6 +75,36 @@ def batch_worktree(tid, *, create=False):
 
 def clean():
     return not git('status', '--porcelain')
+
+
+def assert_candidate(tid, path, original_spec, base_head):
+    if git('branch', '--show-current') != batch_branch(tid):
+        raise ValueError('Worktree branch changed; refusing to commit or publish')
+    if not path.is_file() or path.read_bytes() != original_spec:
+        raise ValueError('Active task specification changed; refusing to commit or publish')
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', base_head, 'HEAD'], cwd=ROOT).returncode:
+        raise ValueError('Worktree history changed; refusing to commit or publish')
+
+
+def push_validated(db, tid, head):
+    branch = batch_branch(tid)
+    if git('branch', '--show-current') != branch or git('rev-parse', 'HEAD') != head or not clean():
+        raise ValueError('Publication requires the clean validated batch HEAD')
+    if not db.execute('SELECT 1 FROM verified WHERE task=? AND head=?', (tid, head)).fetchone():
+        raise ValueError('Current HEAD has no exact validation record for this task; use --validate-only')
+    argv = ['git', '-c', 'push.followTags=false', 'push', 'origin', f'{head}:refs/heads/{branch}']
+    print('+', shlex.join(argv), flush=True)
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND=os.environ.get('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes'))
+    try:
+        rc = subprocess.run(argv, cwd=ROOT, env=env, timeout=60, check=False).returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'Publication error: {exc}', file=sys.stderr)
+        rc = 1
+    if rc:
+        print(f'Local validation preserved; publication failed. Retry: ./task.py {tid} --publish-only', file=sys.stderr)
+        return 4
+    print(f'Published {head[:12]} to origin/{branch}', flush=True)
+    return 0
 
 
 def state_dir():
@@ -289,10 +319,16 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('task',nargs='?'); parser.add_argument('--doctor',action='store_true')
     parser.add_argument('--validate-only',action='store_true'); parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--commit-existing', action='store_true', help='Authorize committing reviewed pre-existing worktree changes in validate/resume/continue mode')
+    parser.add_argument('--publish-only', action='store_true', help='Retry push of the exact clean validated batch HEAD; no model or validation')
     parser.add_argument('--effort',choices=sorted(EFFORTS)); parser.add_argument('--model')
     parser.add_argument('--skip-publish-preflight',action='store_true'); parser.add_argument('--pr',type=int)
     group=parser.add_mutually_exclusive_group(); group.add_argument('--resume',nargs='?',const='task-latest'); group.add_argument('--continue',dest='continuation',action='store_true'); group.add_argument('--sessions',action='store_true')
     parser.add_argument('--report',choices=['json','csv']); args=parser.parse_args()
+    if args.commit_existing and not (args.validate_only or args.resume is not None or args.continuation):
+        parser.error('--commit-existing requires --validate-only, --resume or --continue')
+    if args.publish_only and (args.validate_only or args.commit_existing or args.resume is not None or args.continuation or args.sessions or args.doctor or args.report or not args.task or args.task.lower() == 'next'):
+        parser.error('--publish-only requires an explicit task ID and cannot be combined with other execution modes')
     if args.doctor: return doctor()
     specs=task_specs(); state=state_dir(); db=open_db(state)
     if args.report: report(db,args.report); return 0
@@ -324,11 +360,20 @@ def main():
         if expected: cmd+=['resume',expected]
         cmd+=['-']
         if args.dry_run:
-            print('Worktree:',worktree,'| Branch:',batch_branch(tid)); print(tid,shlex.join(cmd)); print('Preflight:',meta.get('preflight',[])); print('Validation:',meta['validation']); return 0
+            print('Worktree:',worktree,'| Branch:',batch_branch(tid))
+            if args.publish_only:
+                print(tid, 'publish exact validated HEAD (no model or validation)')
+            else:
+                print(tid, 'validate only (no model)' if args.validate_only else shlex.join(cmd))
+                print('Preflight:',meta.get('preflight',[])); print('Validation:',meta['validation'])
+                print('Commit existing changes authorized:', args.commit_existing)
+            return 0
         if not dependencies_ready(db,tid,meta,ref=batch_ref(tid)):
             raise ValueError('Dependency not validated on an ancestor of the batch branch')
         if expected and not worktree.is_dir():
             raise ValueError('Stored session worktree is missing; restore it or use --continue')
+        if args.publish_only and not worktree.is_dir():
+            raise ValueError('Existing batch worktree required for publication retry')
         original_spec=path.read_bytes()
         ROOT=batch_worktree(tid,create=True)
         TASKS=ROOT/'tasks'
@@ -339,28 +384,63 @@ def main():
         if not path.is_file() or path.read_bytes()!=original_spec:
             raise ValueError(f'Task specification differs in {ROOT}; sync the batch branch with main before retrying')
         print(f'Worktree: {ROOT} | Branch: {branch}',flush=True)
+        if args.publish_only:
+            return push_validated(db, tid, git('rev-parse', 'HEAD'))
+        base_head = git('rev-parse', 'HEAD')
+        initially_clean = clean()
         mode='validate' if args.validate_only else 'resume' if expected else 'continue' if args.continuation else 'new'
         run_id=db.execute('INSERT INTO runs(task,worktree,branch,model,effort,mode,started,session,pr) VALUES(?,?,?,?,?,?,?,?,?)',(tid,str(ROOT),branch,model,effort,mode,time.time(),expected,args.pr)).lastrowid; db.commit()
         status,rc,elapsed='blocked',2,None
         try:
             if not dependencies_ready(db,tid,meta): raise ValueError('Dependency not validated on an ancestor of HEAD')
-            if not (args.validate_only or expected or args.continuation) and not clean(): raise ValueError('Dirty worktree; preserve/commit edits or use explicit --continue')
+            if not initially_clean and not args.validate_only and not args.commit_existing:
+                raise ValueError('Dirty worktree; review changes and use --validate-only --commit-existing or explicit --resume/--continue --commit-existing')
             if not args.validate_only:
                 if not shutil.which('codex'): raise ValueError('Codex missing')
                 if not args.skip_publish_preflight and not check_publish_remote(): raise ValueError('origin/main unreachable; no Codex tokens spent')
                 rc=commands(meta.get('preflight',[]))
                 if rc: return rc
+                assert_candidate(tid, path, original_spec, base_head)
+                if initially_clean and not clean():
+                    raise ValueError('Preflight modified the worktree; review changes before starting the agent')
                 status='agent_failed'
                 prompt=PREAMBLE+('Continue unfinished work using current files and Git history.\n\n' if expected or args.continuation else '')+path.read_text()
                 rc=launch(db,run_id,cmd,prompt,expected)
                 if rc: return rc
+            assert_candidate(tid, path, original_spec, base_head)
+            candidate_head=git('rev-parse','HEAD')
             status='validation_failed'; start=time.monotonic(); rc=commands(meta['validation']); elapsed=time.monotonic()-start
             if rc: return rc
+            assert_candidate(tid, path, original_spec, base_head)
+            if git('rev-parse','HEAD') != candidate_head:
+                raise ValueError('Validation changed HEAD; refusing to publish')
             if not clean():
                 status='needs_commit'; rc=3
-                print('Validation passed, but worktree is dirty. Review/commit and rerun --validate-only.',file=sys.stderr); return rc
-            db.execute('INSERT OR REPLACE INTO verified VALUES(?,?,?,?)',(tid,git('rev-parse','HEAD'),str(ROOT),time.time())); db.commit()
-            status='validated'; rc=0; return 0
+                if not args.commit_existing and (args.validate_only or not initially_clean):
+                    print(f'Validation passed, but worktree is dirty. Review changes, then run ./task.py {tid} --validate-only --commit-existing.',file=sys.stderr)
+                    return rc
+                print(f'Committing validated task changes for {tid}', flush=True)
+                rc=commands([['git','add','-A','--','.'],['git','commit','-m',f'feat({tid}): {path.stem[len(tid)+1:].replace("-", " ")}']])
+                if rc: return rc
+                assert_candidate(tid, path, original_spec, base_head)
+                if not clean():
+                    rc=3; return rc
+                candidate_head=git('rev-parse','HEAD')
+                status='validation_failed'; start=time.monotonic()
+                rc=commands(meta['validation']); elapsed+=time.monotonic()-start
+                if rc: return rc
+            assert_candidate(tid, path, original_spec, base_head)
+            if not clean():
+                status='needs_commit'; rc=3
+                print('Validation modified the worktree; no validation record or push created.',file=sys.stderr)
+                return rc
+            head=git('rev-parse','HEAD')
+            if head != candidate_head:
+                raise ValueError('Validation changed HEAD; refusing to publish')
+            db.execute('INSERT OR REPLACE INTO verified VALUES(?,?,?,?)',(tid,head,str(ROOT),time.time())); db.commit()
+            status='validated'; rc=4
+            rc=push_validated(db, tid, head)
+            return rc
         except KeyboardInterrupt:
             status='interrupted'; rc=130; return rc
         finally:
