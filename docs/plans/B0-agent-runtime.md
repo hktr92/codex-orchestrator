@@ -1,6 +1,6 @@
 # B0 — Agent runtime
 
-Status: B0-0001–0004 implemented, with published batch HEAD a5a6835da4ee3cdcb2786382df5504688fa47c64 and owner-reported validation/queue exhaustion. R1–R7 approved. Static review identified safety/lifecycle fixes; B0-0005 is approved and queued. Live model smoke and final human acceptance remain pending.
+Status: B0-0001–0005 implemented and reviewed; PRs #1–#3 merged. Owner-reported live new-thread and same-thread resume probes both exit 0 (2026-12-04); see ../research/B0-owner-smoke.md. Formatting applied directly to main by explicit owner authorization. Owner authorizes B1; run cumulative validation on clean updated main before starting B1. Unexercised live behavior remains recorded as limitations.
 
 Authorities: ../product/baseline.md, ../product/roadmap.md, ../decisions/README.md, ../decisions/B0-owner-review.md, ../architecture/baseline.md, ../research/bootstrap-runner.md and AGENTS.md.
 

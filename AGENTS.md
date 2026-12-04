@@ -10,7 +10,7 @@ Use a single Rust crate with library and binary initially. Prefer explicit deter
 
 Run task-specific checks and the repository validation gate. Do not weaken tests to make them pass. Report exact commands and unexecuted checks. Workers leave scoped changes for host validation, commit and push; do not stage or commit on your own. The Python bootstrap and future Rust runner own Git operations. Human review and merge remain explicit; batch publication follows the workflow below. Preserve unrelated user edits, credentials and local state.
 
-Approved decisions: docs/decisions/README.md and docs/decisions/B0-owner-review.md (R1–R7, approved after B0-0001). Roadmap: docs/product/roadmap.md. Current batch: docs/plans/B0-agent-runtime.md. EPS is the compatibility baseline; Fiscally migrates to canonical tasks, retaining docs/issues/ as archive. Read only relevant authorities. Fake runtime processes and non-agent version/help/schema commands are allowed for B0; real model smoke is owner-only, never nested in a worker or automated validation.
+Approved decisions: docs/decisions/README.md and docs/decisions/B0-owner-review.md (R1–R7, approved after B0-0001). Roadmap: docs/product/roadmap.md. Current batch: docs/plans/B1-single-task-execution.md. B0 evidence: docs/research/B0-owner-smoke.md. EPS is the compatibility baseline; Fiscally migrates to canonical tasks, retaining docs/issues/ as archive. Read only relevant authorities. Fake runtime processes and non-agent version/help/schema commands are allowed for B0; real model smoke is owner-only, never nested in a worker or automated validation.
 
 ## Batch publication workflow (owner amendment to D8)
 
