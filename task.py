@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EPS Codex dispatcher, adapted from the Fiscally task.py workflow.
+"""Bootstrap Codex dispatcher, imported from the EPS task.py workflow.
 Local state only. No automatic push/merge; no global session resume.
 """
 import argparse
@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parent
 TASKS = ROOT / 'tasks'
 EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max'}
 PREAMBLE = ('You are already inside the worker launched by task.py. Execute this task directly. '
-            'Do not invoke task.py, Codex or nested agents. Read relevant approved EPS docs. '
-            'Use disposable synthetic test data only; never modify a public/demo database. '
+            'Do not invoke task.py, Codex or nested agents. Read AGENTS.md and the relevant approved project documentation. '
+            'Use isolated test fixtures; do not modify unrelated environments or credentials. '
             'Preserve user edits. Do not push or merge. Make a scoped local task commit only '
             'after validation, or leave changes uncommitted with an explicit blocker.\n\n')
 
@@ -79,7 +79,7 @@ def clean():
 
 def state_dir():
     path = Path(git('rev-parse', '--git-common-dir'))
-    path = (ROOT / path).resolve() / 'eps-task-state'
+    path = (ROOT / path).resolve() / 'orchestrator-task-state'
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -174,14 +174,14 @@ def commands(items):
 
 def doctor():
     missing = []
-    for tool in ('git','codex','docker','pnpm','node','python3'):
+    for tool in ('git','codex','cargo','rustc','python3'):
         location = shutil.which(tool)
         print(f'{tool}: {location or "missing"}')
         if not location:
             missing.append(tool)
     if missing:
         return 2
-    return commands([['codex','--version'],['docker','compose','version'],['docker','info','--format','{{.ServerVersion}}'],['node','--version'],['pnpm','--version']])
+    return commands([['git','--version'],['codex','--version'],['rustc','--version'],['cargo','--version'],['cargo','fmt','--version'],['cargo','clippy','--version']])
 
 
 def check_publish_remote():
