@@ -39,3 +39,9 @@ The fake process tests cover handshake, out-of-order correlations, interleaved e
 ## Direct review follow-up
 
 Added regressions for ordinary protocol notifications, active-thread resume, cancelled required input, modified approval payloads and cancelled start futures. Writer observes fatal state during an in-flight write as well as between messages. This patch is a static review change; local validation and owner live smoke remain pending. The historical B0-0005 validation report above does not cover this patch.
+
+## Live resume review follow-up
+
+Owner smoke on CLI 0.173.0 succeeded for a new thread (exit 0, matching terminal completion, token usage and rate-limit update). Resume returned the same thread and a new turn ID, but an event with the previous turn ID caused IdentityMismatch and exit 4. The event method was not recorded, and the second turn's terminal state is unknown. Do not retry that uncertain turn automatically.
+
+On resume, request history explicitly and retain proven terminal turn IDs from the owned thread. Known turn-scoped notifications for those IDs are surfaced separately as Historical, without updating active-turn usage or completion. Unknown IDs, wrong threads, policy changes, and server requests are not exempted. Record active-turn completion only for the current turn. This also handles late notifications for locally observed terminal turns. History beyond the hydrated response is not inferred; unknown identities still fail closed. Paginated reconciliation belongs in B2. New regression fixtures simulate previous-turn usage and completion arriving after a new start response, and an unknown-turn mismatch. Live resume and local automated validation of this patch remain pending.

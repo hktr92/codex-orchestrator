@@ -225,6 +225,13 @@ pub enum RuntimeEvent {
         usage: TokenUsage,
     },
     Completed(TurnResult),
+    /// A replay or delayed notification for a known terminal turn in the same thread.
+    /// Never counts as active-turn usage or terminal evidence.
+    Historical {
+        method: String,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    },
     ServerRequest(crate::ServerRequest),
     UnknownAdditive {
         method: String,
@@ -241,6 +248,7 @@ pub struct CodexAdapter {
     policy: RuntimePolicy,
     thread: Option<ThreadId>,
     active_turn: Option<TurnId>,
+    terminal_turns: HashSet<TurnId>,
     uncertain: bool,
     unresolved_protocol: bool,
     answered_requests: HashSet<String>,
@@ -262,6 +270,7 @@ impl CodexAdapter {
             policy,
             thread: None,
             active_turn: None,
+            terminal_turns: HashSet::new(),
             uncertain: false,
             unresolved_protocol: false,
             answered_requests: HashSet::new(),
@@ -343,6 +352,7 @@ impl CodexAdapter {
         self.uncertain = true;
         let result = match self.transport.request("thread/resume", json!({
             "threadId":thread_id.0, "cwd":self.policy.cwd, "model":self.policy.model,
+            "excludeTurns":false,
             "sandbox":"workspace-write", "approvalPolicy":self.policy.approval(),
             "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
         })).await {
@@ -396,6 +406,22 @@ impl CodexAdapter {
             return Err(AdapterError::UnknownOutcome(
                 "resumed thread is not confirmed idle; reconcile before starting another turn".into(),
             ));
+        }
+        let turns = result
+            .pointer("/thread/turns")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AdapterError::UnknownOutcome("resume omitted turn history".into()))?;
+        for turn in turns {
+            let id = string_at(turn, &["id"])?;
+            if !matches!(
+                turn.get("status").and_then(Value::as_str),
+                Some("completed" | "failed" | "interrupted")
+            ) {
+                return Err(AdapterError::UnknownOutcome(
+                    "resumed history contains a nonterminal or unknown turn".into(),
+                ));
+            }
+            self.terminal_turns.insert(TurnId(id));
         }
         self.uncertain = false;
         Ok(())
@@ -735,6 +761,21 @@ impl CodexAdapter {
                 actual: actual.0.clone(),
             });
         }
+        // Resume can replay old-turn notifications after the next turn/start reply.
+        // Recognize only proven terminal IDs from the owned thread, never arbitrary IDs.
+        // Thread-scoped settings/status events still take their normal validation path.
+        if let (Some(thread), Some(turn)) = (&thread, &turn)
+            && self.thread.as_ref() == Some(thread)
+            && self.active_turn.as_ref() != Some(turn)
+            && self.terminal_turns.contains(turn)
+            && is_historical_notification(&event.method)
+        {
+            return Ok(RuntimeEvent::Historical {
+                method: event.method,
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+            });
+        }
         if let (Some(expected), Some(actual)) = (&self.active_turn, &turn)
             && expected != actual
         {
@@ -814,6 +855,7 @@ impl CodexAdapter {
                         )));
                     }
                 };
+                self.terminal_turns.insert(TurnId(id.clone()));
                 self.active_turn = None;
                 self.uncertain = self.unresolved_protocol;
                 Ok(RuntimeEvent::Completed(TurnResult {
@@ -1001,6 +1043,33 @@ impl CodexAdapter {
         self.transport.shutdown().await;
         outcome
     }
+}
+
+/// Only known turn-scoped notifications may be treated as historical. Policy
+/// changes, unknown notifications and server requests are not exempted.
+fn is_historical_notification(method: &str) -> bool {
+    matches!(
+        method,
+        "thread/tokenUsage/updated"
+            | "turn/started"
+            | "turn/completed"
+            | "turn/diff/updated"
+            | "turn/plan/updated"
+            | "item/started"
+            | "item/completed"
+            | "item/agentMessage/delta"
+            | "item/agentMessage/updated"
+            | "item/commandExecution/outputDelta"
+            | "item/commandExecution/updated"
+            | "item/commandExecution/terminalInteraction"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/summaryPartAdded"
+            | "item/reasoning/textDelta"
+            | "item/fileChange/outputDelta"
+            | "item/fileChange/patchUpdated"
+            | "item/mcpToolCall/progress"
+            | "item/plan/delta"
+    )
 }
 
 fn string_at(value: &Value, path: &[&str]) -> Result<String, AdapterError> {

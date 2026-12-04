@@ -82,3 +82,7 @@ rm -rf -- "$SMOKE_DIR"
 ```
 
 If the turn times out, the process disconnects, a required capability is missing, effective policy differs, or no authoritative terminal event arrives, record the observed status as blocked or unknown. Do not blindly retry a turn whose remote outcome is uncertain. Preserve the thread ID and inspect it through a fresh explicit resume only when the owner decides it is safe. Do not expand sandbox/network permissions to make the gate pass. No model usage, credentials, account changes, reset credits or privileged actions are part of automated validation.
+
+## Live resume regression observation
+
+Owner-reported CLI 0.173.0 new-thread probe: completed, exit 0; reported workspaceWrite, approval never, network false, token usage 20,572 input / 11,520 cached input / 5 output / 0 reasoning, and a rate-limit update. Subsequent resume returned the same thread and a new turn but failed with IdentityMismatch for the previous turn ID (exit 4); the method and final status are unconfirmed. The follow-up patch separates known historical notifications from active-turn events. Repeat the smoke pair on a fresh disposable thread after local validation. Do not blindly retry the uncertain turn; leave its original thread for explicit inspection/reconciliation. B0 owner gate remains pending successful resume.

@@ -598,3 +598,68 @@ async fn effective_settings_change_must_preserve_policy() {
     assert!(adapter.start_turn("must not start", None, None).await.is_err());
     adapter.shutdown().await;
 }
+
+#[tokio::test]
+async fn resumed_turn_ignores_only_known_historical_notifications() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-resume-history"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    let thread = ThreadId("thr_fixture".into());
+    adapter.resume_thread(thread.clone()).await.unwrap();
+    let active = adapter.start_turn("next", None, None).await.unwrap();
+    for expected in ["thread/tokenUsage/updated", "turn/completed"] {
+        let event = adapter.next_event().await.unwrap().unwrap();
+        let RuntimeEvent::Historical {
+            method,
+            thread_id,
+            turn_id,
+        } = event else {
+            panic!("expected historical notification");
+        };
+        assert_eq!(method, expected);
+        assert_eq!(thread_id, thread);
+        assert_eq!(turn_id.0, "turn_old");
+    }
+    let mut usage_events = 0;
+    loop {
+        match adapter.next_event().await.unwrap().unwrap() {
+            RuntimeEvent::Usage { turn_id, .. } => {
+                assert_eq!(turn_id, active);
+                usage_events += 1;
+            }
+            RuntimeEvent::Completed(result) => {
+                assert_eq!(result.id, active);
+                assert_eq!(result.status, TurnStatus::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(usage_events, 2);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn resumed_turn_does_not_ignore_unknown_turn_identity() {
+    let mut adapter = CodexAdapter::connect(
+        config("adapter-resume-foreign"),
+        policy(ApprovalMode::Interactive, false),
+    )
+    .await
+    .unwrap();
+    adapter
+        .resume_thread(ThreadId("thr_fixture".into()))
+        .await
+        .unwrap();
+    let active = adapter.start_turn("next", None, None).await.unwrap();
+    assert!(matches!(
+        adapter.next_event().await,
+        Err(AdapterError::IdentityMismatch { expected, actual })
+            if expected == active.0 && actual == "turn_unknown"
+    ));
+    assert!(adapter.start_turn("must not overlap", None, None).await.is_err());
+    adapter.shutdown().await;
+}
