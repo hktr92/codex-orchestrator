@@ -1,0 +1,385 @@
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+
+fn emit(value: Value) {
+    println!("{}", value);
+    io::stdout().flush().unwrap();
+}
+
+fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("codex-cli 0.173.0");
+        return;
+    }
+    let mode = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--mode=").map(str::to_owned))
+        .or_else(|| std::env::var("FAKE_APP_SERVER_MODE").ok())
+        .unwrap_or_default();
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut held = Vec::new();
+    while let Some(Ok(line)) = lines.next() {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            if mode == "stderr" {
+                eprint!("{}", "diagnostic ".repeat(9000));
+            }
+            emit(json!({"id":message["id"],"result":{"userAgent":"fake"}}));
+            continue;
+        }
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            if matches!(mode.as_str(), "cli-requests" | "cli-input") && message.get("id").is_some()
+            {
+                emit(
+                    json!({"method":"turn/completed","params":{"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}}}),
+                );
+            }
+            if message.get("id").is_some() && mode == "server-request" {
+                break;
+            }
+            if mode == "requests" && message.get("id").is_some() {
+                emit(json!({"method":"fixture/decision-observed","params":{"response":message}}));
+            }
+            if mode == "adapter-requests" && message.get("id").is_some() {
+                emit(json!({"method":"fixture/decision-observed","params":{"response":message}}));
+                match message["id"].as_str() {
+                    Some("cmd-1") => emit(
+                        json!({"id":"input-1","method":"item/tool/requestUserInput","params":{"itemId":"item-2","threadId":"thr_fixture","turnId":"turn_fixture","questions":[{"id":"q1","header":"Choice","question":"Choose","options":[{"label":"A","description":"A"}]}]}}),
+                    ),
+                    Some("input-1") => emit(
+                        json!({"id":"wrong-1","method":"item/fileChange/requestApproval","params":{"itemId":"item-3","threadId":"thr_wrong","turnId":"turn_fixture"}}),
+                    ),
+                    Some("wrong-1") => emit(
+                        json!({"id":"unknown-1","method":"fixture/unknownRequest","params":{"threadId":"thr_fixture","turnId":"turn_fixture"}}),
+                    ),
+                    _ => {}
+                }
+            }
+            continue;
+        };
+        if method == "initialized" {
+            if mode == "server-request" {
+                emit(json!({"id":"approval-pending","method":"fixture/approval","params":{}}));
+            } else if mode == "overload-requests" {
+                emit(json!({"id":"request-1","method":"fixture/request","params":{}}));
+                emit(json!({"id":"request-2","method":"fixture/request","params":{}}));
+            } else if mode == "requests" {
+                emit(
+                    json!({"id":"command-1","method":"item/commandExecution/requestApproval","params":{"itemId":"item-c","command":"echo safe","cwd":"/tmp","threadId":"thr_fixture","turnId":"turn_fixture","startedAtMs":1}}),
+                );
+                emit(
+                    json!({"id":"file-1","method":"item/fileChange/requestApproval","params":{"itemId":"item-f","threadId":"thr_fixture","turnId":"turn_fixture","startedAtMs":2}}),
+                );
+                emit(
+                    json!({"id":"input-1","method":"item/tool/requestUserInput","params":{"itemId":"item-i","threadId":"thr_fixture","turnId":"turn_fixture","isBlocking":true,"questions":[{"id":"q1","header":"Choice","question":"Choose","options":[{"label":"A","description":"A"}]}]}}),
+                );
+                emit(
+                    json!({"id":"unknown-1","method":"fixture/unknownRequest","params":{"safe":false}}),
+                );
+            } else if mode == "capabilities" {
+                emit(
+                    json!({"method":"account/rateLimits/updated","params":{"ordinaryUsageAllowed":true,"rateLimits":null}}),
+                );
+            }
+            continue;
+        }
+        if mode.starts_with("cli-") {
+            let id = message["id"].clone();
+            match method {
+                "model/list" => emit(
+                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[]}]}}),
+                ),
+                "account/read" | "account/rateLimits/read" => {
+                    emit(json!({"id":id,"error":{"code":-32601,"message":"unavailable"}}))
+                }
+                "thread/start" => emit(
+                    json!({"id":id,"result":{"thread":{"id":"thr_cli"},"cwd":message["params"]["cwd"],"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
+                ),
+                "turn/start" => {
+                    emit(
+                        json!({"id":id,"result":{"turn":{"id":"turn_cli","status":"inProgress","items":[]}}}),
+                    );
+                    if matches!(mode.as_str(), "cli-requests" | "cli-input") {
+                        if mode == "cli-input" {
+                            emit(
+                                json!({"id":"server-input","method":"item/tool/requestUserInput","params":{"itemId":"input-item","isBlocking":true,"questions":[{"id":"q1","header":"Answer","question":"Provide input","options":[]}],"threadId":"thr_cli","turnId":"turn_cli"}}),
+                            );
+                        } else {
+                            emit(
+                                json!({"id":"server-approval","method":"item/commandExecution/requestApproval","params":{"itemId":"safe-item","command":"echo safe","threadId":"thr_cli","turnId":"turn_cli"}}),
+                            );
+                        }
+                        continue;
+                    }
+                    let mut params = json!({"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}});
+                    if mode == "cli-interrupted" {
+                        params["turn"]["status"] = json!("interrupted");
+                    }
+                    if mode == "cli-failed" {
+                        params["turn"]["status"] = json!("failed");
+                    }
+                    if mode == "cli-unknown" {
+                        params.as_object_mut().unwrap().remove("threadId");
+                    }
+                    if mode == "cli-invalid" {
+                        params["turn"]["status"] = json!("inProgress");
+                    }
+                    emit(json!({"method":"turn/completed","params":params}));
+                }
+                _ => emit(json!({"id":id,"result":{}})),
+            }
+            continue;
+        }
+        if mode == "capabilities" || mode == "incompatible" {
+            let id = message["id"].clone();
+            match method {
+                "model/list" if mode == "incompatible" => {
+                    emit(json!({"id":id,"error":{"code":-32601,"message":"method unavailable"}}))
+                }
+                "model/list" => {
+                    let second = message["params"]["cursor"].as_str() == Some("next");
+                    let model = if second { "model-b" } else { "model-a" };
+                    let next = if second { Value::Null } else { json!("next") };
+                    emit(
+                        json!({"id":id,"result":{"data":[{"id":model,"model":model,"displayName":model,"supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}],"nextCursor":next}}),
+                    );
+                }
+                "account/rateLimits/read" | "account/read" => emit(
+                    json!({"id":id,"error":{"code":-32601,"message":"unsupported in fixture"}}),
+                ),
+                _ => emit(json!({"id":id,"result":{}})),
+            }
+            continue;
+        }
+        if mode == "turn-controls" || mode == "turn-controls-no-terminal" {
+            let id = message["id"].clone();
+            match method {
+                "thread/start" => emit(
+                    json!({"id":id,"result":{"thread":{"id":"thr_fixture"},"cwd":message["params"]["cwd"],"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
+                ),
+                "turn/start" => emit(
+                    json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                ),
+                "turn/steer" => emit(
+                    json!({"id":id,"result":{"accepted":true,"expectedTurnId":message["params"]["expectedTurnId"]}}),
+                ),
+                "turn/interrupt" => {
+                    let thread = message["params"]["threadId"].clone();
+                    let turn = message["params"]["turnId"].clone();
+                    emit(json!({"id":id,"result":{}}));
+                    if mode == "turn-controls" {
+                        emit(
+                            json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"interrupted","items":[]}}}),
+                        );
+                    }
+                }
+                _ => emit(json!({"id":id,"result":{}})),
+            }
+            continue;
+        }
+        if mode.starts_with("adapter") {
+            let id = message["id"].clone();
+            match method {
+                "thread/start" | "thread/resume" => {
+                    let thread_id = if mode == "adapter-mismatch" {
+                        "thr_wrong"
+                    } else {
+                        message["params"]["threadId"]
+                            .as_str()
+                            .unwrap_or("thr_fixture")
+                    };
+                    let approval = if mode == "adapter-policy-mismatch" {
+                        json!("never")
+                    } else if mode == "adapter-policy-missing" {
+                        Value::Null
+                    } else {
+                        message["params"]["approvalPolicy"].clone()
+                    };
+                    let network = if mode == "adapter-policy-mismatch" {
+                        json!(true)
+                    } else if mode == "adapter-policy-missing" {
+                        Value::Null
+                    } else {
+                        message["params"]["config"]["sandbox_workspace_write"]["network_access"]
+                            .clone()
+                    };
+                    let cwd = if mode == "adapter-cwd-mismatch" {
+                        "/tmp".to_owned()
+                    } else {
+                        message["params"]["cwd"].as_str().unwrap_or("/").to_owned()
+                    };
+                    let roots = if mode == "adapter-policy-missing" {
+                        Value::Null
+                    } else if mode == "adapter-roots-mismatch" {
+                        json!([cwd, "/"])
+                    } else {
+                        json!([cwd])
+                    };
+                    let thread_status = if mode == "adapter-resume-active" {
+                        json!({"type":"active","activeFlags":[]})
+                    } else {
+                        json!({"type":"idle"})
+                    };
+                    let mut result = json!({"thread":{"id":thread_id,"status":thread_status,"turns":[]},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
+                    if mode == "adapter-policy-missing" {
+                        result.as_object_mut().unwrap().remove("cwd");
+                    }
+                    emit(json!({"id":id,"result":result}));
+                }
+                "thread/read" => emit(
+                    json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"]},"turns":[]}}),
+                ),
+                "turn/start" => {
+                    if mode == "adapter-cancel-start" {
+                        // Signal receipt through the disposable fixture, then withhold the reply.
+                        let cwd = message["params"]["cwd"].as_str().unwrap();
+                        std::fs::write(std::path::Path::new(cwd).join("turn-received"), b"1")
+                            .unwrap();
+                        continue;
+                    }
+                    if mode == "adapter-disconnect" {
+                        emit(json!({"method":"fixture/turn-start-count","params":{"count":1}}));
+                        break;
+                    }
+                    let thread_id = message["params"]["threadId"].clone();
+                    if mode == "adapter-requests" {
+                        emit(
+                            json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                        );
+                        emit(
+                            json!({"id":"cmd-1","method":"item/commandExecution/requestApproval","params":{"itemId":"item-1","command":"echo safe","threadId":"thr_fixture","turnId":"turn_fixture"}}),
+                        );
+                        continue;
+                    }
+                    emit(
+                        json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                    );
+                    emit(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":"turn_fixture","delta":"synthetic"}}),
+                    );
+                    let usage = json!({"last":{"inputTokens":10,"outputTokens":3},"total":{"inputTokens":10,"cachedInputTokens":0,"outputTokens":3,"reasoningOutputTokens":0,"totalTokens":13}});
+                    emit(
+                        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":"turn_fixture","tokenUsage":usage}}),
+                    );
+                    emit(
+                        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":"turn_fixture","tokenUsage":usage}}),
+                    );
+                    let status = if mode == "adapter-failed" {
+                        "failed"
+                    } else if mode == "adapter-interrupted" {
+                        "interrupted"
+                    } else {
+                        "completed"
+                    };
+                    if mode == "adapter-normal-events" {
+                        emit(json!({"method":"thread/status/changed","params":{"threadId":thread_id,"status":{"type":"active","activeFlags":[]}}}));
+                        emit(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":message["params"]["approvalPolicy"],"cwd":message["params"]["cwd"],"sandboxPolicy":message["params"]["sandboxPolicy"]}}}));
+                        for method in [
+                            "turn/diff/updated",
+                            "turn/plan/updated",
+                            "item/reasoning/summaryTextDelta",
+                            "item/reasoning/summaryPartAdded",
+                            "item/reasoning/textDelta",
+                            "item/fileChange/outputDelta",
+                            "item/mcpToolCall/progress",
+                        ] {
+                            emit(json!({"method":method,"params":{"threadId":thread_id,"turnId":"turn_fixture"}}));
+                        }
+                    }
+                    if mode == "adapter-settings-conflict" {
+                        emit(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":"never","cwd":message["params"]["cwd"],"sandboxPolicy":{"type":"dangerFullAccess"}}}}));
+                    }
+                    if mode == "adapter-lifecycle" {
+                        emit(
+                            json!({"method":"thread/started","params":{"thread":{"id":thread_id}}}),
+                        );
+                        emit(
+                            json!({"method":"turn/started","params":{"threadId":thread_id,"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
+                        );
+                        emit(
+                            json!({"method":"item/started","params":{"threadId":thread_id,"turnId":"turn_fixture","item":{"id":"item_fixture","type":"commandExecution"},"startedAtMs":1}}),
+                        );
+                        emit(
+                            json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":"turn_fixture","item":{"id":"item_fixture","type":"commandExecution"},"completedAtMs":2}}),
+                        );
+                    }
+                    let mut terminal = json!({"threadId":thread_id,"turn":{"id":"turn_fixture","status":status,"items":[]}});
+                    if mode == "adapter-terminal-missing-thread" {
+                        terminal.as_object_mut().unwrap().remove("threadId");
+                    }
+                    if mode == "adapter-terminal-missing-turn" {
+                        terminal["turn"].as_object_mut().unwrap().remove("id");
+                    }
+                    if mode == "adapter-terminal-invalid-status" {
+                        terminal["turn"]["status"] = json!("inProgress");
+                    }
+                    if mode == "adapter-terminal-wrong-thread" {
+                        terminal["threadId"] = json!("thr_wrong");
+                    }
+                    emit(json!({"method":"turn/completed","params":terminal}));
+                }
+                _ => emit(json!({"id":id,"result":{}})),
+            }
+            continue;
+        }
+        if mode == "frames" {
+            let mut stdout = io::stdout().lock();
+            let response =
+                serde_json::to_vec(&json!({"id":message["id"],"result":{"ok":true}})).unwrap();
+            stdout.write_all(&response[..response.len() / 2]).unwrap();
+            stdout.flush().unwrap();
+            stdout.write_all(&response[response.len() / 2..]).unwrap();
+            stdout
+                .write_all(b"\n{\"method\":\"fixture/batched\",\"params\":{}}\n")
+                .unwrap();
+            stdout.flush().unwrap();
+            continue;
+        }
+        match mode.as_str() {
+            "malformed" => {
+                println!("{{bad json");
+                break;
+            }
+            "oversized" => {
+                println!("{}", "x".repeat(1024));
+                break;
+            }
+            "unknown" => {
+                emit(json!({"wat":true}));
+                break;
+            }
+            "eof" => break,
+            "late" => {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                emit(json!({"id":message["id"],"result":{"late":true}}));
+                emit(json!({"method":"fixture/late-reply-drained","params":{}}));
+            }
+            "error" => {
+                emit(json!({"id":message["id"],"error":{"code":-1,"message":"synthetic failure"}}))
+            }
+            "multiplex" => {
+                held.push(message);
+                if held.len() == 2 {
+                    emit(json!({"id":held[1]["id"],"result":{"which":2}}));
+                    emit(json!({"method":"fixture/event","params":{"n":1}}));
+                    emit(
+                        json!({"id":"approval-1","method":"fixture/approval","params":{"prompt":"synthetic"}}),
+                    );
+                    emit(json!({"id":held[0]["id"],"result":{"which":1}}));
+                }
+            }
+            "overload" => {
+                emit(json!({"method":"fixture/event","params":{"n":1}}));
+                emit(json!({"method":"fixture/event","params":{"n":2}}));
+                emit(json!({"id":message["id"],"result":{}}));
+            }
+            "server-request" => {
+                emit(json!({"id":"approval-pending","method":"fixture/approval","params":{}}));
+                // Continue reading until shutdown closes stdin or client responds.
+            }
+            _ => emit(json!({"id":message["id"],"result":{"ok":true}})),
+        }
+    }
+}

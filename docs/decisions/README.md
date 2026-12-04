@@ -2,6 +2,8 @@
 
 Owner approved D1–D12 with D10 amended to require Fiscally migration rather than dual-format compatibility. The decisions below govern v0.1. [B0 owner review (R1–R7)](B0-owner-review.md) is approved and refines D2, D8, D11 and D12; its decisions supersede unresolved proposals in the B0-0001 research record. Other proposed implementation details remain subject to task-level research and owner review.
 
+B0's researched runtime-client choice is recorded separately in [B0-runtime-client.md](B0-runtime-client.md); it refines D2/D11 for implementation and does not amend the approved decisions.
+
 ## D1 — Single Rust crate
 
 Library plus binary, Rust 2024; split only on demonstrated need.
