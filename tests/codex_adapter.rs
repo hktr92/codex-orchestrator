@@ -624,8 +624,13 @@ async fn resumed_turn_ignores_only_known_historical_notifications() {
         assert_eq!(turn_id.0, "turn_old");
     }
     let mut usage_events = 0;
+    let mut goal_cleared = false;
     loop {
         match adapter.next_event().await.unwrap().unwrap() {
+            RuntimeEvent::Metadata { method, .. } if method == "thread/goal/cleared" => {
+                goal_cleared = true;
+            }
+            RuntimeEvent::UnknownCritical { method, .. } => panic!("unexpected critical: {method}"),
             RuntimeEvent::Usage { turn_id, .. } => {
                 assert_eq!(turn_id, active);
                 usage_events += 1;
@@ -639,6 +644,7 @@ async fn resumed_turn_ignores_only_known_historical_notifications() {
         }
     }
     assert_eq!(usage_events, 2);
+    assert!(goal_cleared);
     adapter.shutdown().await;
 }
 

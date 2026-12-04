@@ -953,6 +953,23 @@ impl CodexAdapter {
                     raw: p.clone(),
                 })
             }
+            // Goal state is advisory to this adapter; it is not turn completion
+            // or an approval/sandbox policy change.
+            "thread/goal/cleared" => {
+                if thread.is_none() || thread != self.thread {
+                    self.uncertain = true;
+                    self.unresolved_protocol = true;
+                    return Err(AdapterError::Malformed(
+                        "goal notification has no matching thread identity".into(),
+                    ));
+                }
+                Ok(RuntimeEvent::Metadata {
+                    method: event.method,
+                    thread_id: thread,
+                    turn_id: turn,
+                    raw: p.clone(),
+                })
+            }
             // Known informational notifications from the audited 0.173.0 schema.
             "turn/diff/updated"
             | "turn/plan/updated"

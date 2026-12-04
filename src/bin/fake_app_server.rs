@@ -269,6 +269,7 @@ fn main() {
                         };
                         emit(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":historical_id,"tokenUsage":{"last":{"inputTokens":100},"total":{"inputTokens":100}}}}));
                         emit(json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":historical_id,"status":"completed","items":[]}}}));
+                        emit(json!({"method":"thread/goal/cleared","params":{"threadId":thread_id}}));
                     }
                     emit(
                         json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":"turn_fixture","delta":"synthetic"}}),
