@@ -222,7 +222,12 @@ fn main() {
                     } else {
                         json!({"type":"idle"})
                     };
-                    let mut result = json!({"thread":{"id":thread_id,"status":thread_status,"turns":[]},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
+                    let history = if matches!(mode.as_str(), "adapter-resume-history" | "adapter-resume-foreign") {
+                        json!([{"id":"turn_old","status":"completed","items":[]}])
+                    } else {
+                        json!([])
+                    };
+                    let mut result = json!({"thread":{"id":thread_id,"status":thread_status,"turns":history},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
                     if mode == "adapter-policy-missing" {
                         result.as_object_mut().unwrap().remove("cwd");
                     }
@@ -256,6 +261,15 @@ fn main() {
                     emit(
                         json!({"id":id,"result":{"turn":{"id":"turn_fixture","status":"inProgress","items":[]}}}),
                     );
+                    if matches!(mode.as_str(), "adapter-resume-history" | "adapter-resume-foreign") {
+                        let historical_id = if mode == "adapter-resume-foreign" {
+                            "turn_unknown"
+                        } else {
+                            "turn_old"
+                        };
+                        emit(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":historical_id,"tokenUsage":{"last":{"inputTokens":100},"total":{"inputTokens":100}}}}));
+                        emit(json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":{"id":historical_id,"status":"completed","items":[]}}}));
+                    }
                     emit(
                         json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":"turn_fixture","delta":"synthetic"}}),
                     );

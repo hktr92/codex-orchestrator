@@ -235,6 +235,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     event = tokio::time::timeout(Duration::from_secs(180), adapter.next_event()) => {
                         match event {
                             Ok(Ok(Some(RuntimeEvent::Completed(result)))) => break result,
+                            Ok(Ok(Some(RuntimeEvent::Historical { method, thread_id, turn_id }))) => {
+                                println!("historical event ignored for active turn: method={method} thread={} turn={}", thread_id.0, turn_id.0);
+                            }
                             Ok(Ok(Some(RuntimeEvent::Usage { thread_id, turn_id, usage }))) => {
                                 println!("usage: thread={} turn={} {}", thread_id.0, turn_id.0, serde_json::to_string(&usage)?);
                             }
