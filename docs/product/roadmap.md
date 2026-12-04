@@ -1,6 +1,6 @@
 # v0.1 implementation roadmap
 
-Approved direction; detailed specifications are authored one batch at a time. The 20 tasks below are planning slots, not proof of implementation. Only B0 is queued now. B0–B2 use task.py, B3–B4 use Rust after the explicit cutover gate. Replan subsequent batches after reviewing evidence rather than freezing unverified contracts.
+Approved direction; detailed specifications are authored one batch at a time. The 21 tasks below are planning slots, not proof of implementation. Only B0 is queued now. B0–B2 use task.py, B3–B4 use Rust after the explicit cutover gate. Replan subsequent batches after reviewing evidence rather than freezing unverified contracts.
 
 ## B0 — Agent runtime
 
@@ -10,14 +10,15 @@ Approved direction; detailed specifications are authored one batch at a time. Th
 | B0-0002 | Async process lifecycle and JSON-RPC transport | B0-0001 |
 | B0-0003 | Codex adapter, sessions, turns and streaming | B0-0002 |
 | B0-0004 | Runtime controls, capabilities and owner smoke gate | B0-0003 |
+| B0-0005 | Runtime review fixes and safety invariants | B0-0004 |
 
-Exit gate: Fake-server gates plus owner-run real smoke; approved protocol baseline and R1–R7 runtime policies.
+Exit gate: All B0 tasks including review fixes pass fake-server gates, review findings are resolved, and owner-run real smoke passes; approved protocol baseline and R1–R7 runtime policies.
 
 ## B1 — Single-task execution
 
 | Task | Scope | Dependencies |
 | --- | --- | --- |
-| B1-0001 | Project config and canonical task discovery | B0-0004 |
+| B1-0001 | Project config and canonical task discovery | B0-0005 |
 | B1-0002 | Persistent execution state and migrations | B1-0001 |
 | B1-0003 | Git workspace and preflight | B1-0001 |
 | B1-0004 | Single-task execution lifecycle | B1-0002, B1-0003 |
