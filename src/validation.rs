@@ -60,8 +60,8 @@ pub fn request_from_state(
         .as_ref()
         .canonicalize()
         .map_err(|error| format!("resolve project root: {error}"))?;
-    let _lock = RepositoryState::lock_repository(&project_root)
-        .map_err(|error| error.to_string())?;
+    let _lock =
+        RepositoryState::lock_repository(&project_root).map_err(|error| error.to_string())?;
     let state = RepositoryState::open(&project_root).map_err(|error| error.to_string())?;
     request_from_locked_state(&project_root, execution_id, &state)
 }
@@ -236,7 +236,11 @@ fn fingerprint_path(root: &Path, relative: &str) -> Result<String, String> {
         Err(error) => return Err(format!("stat {relative}: {error}")),
     };
     let parent = path.parent().ok_or("missing candidate parent")?;
-    if !parent.canonicalize().map_err(|error| error.to_string())?.starts_with(root) {
+    if !parent
+        .canonicalize()
+        .map_err(|error| error.to_string())?
+        .starts_with(root)
+    {
         return Err(format!("candidate path escapes workspace: {relative:?}"));
     }
     let mut digest = Sha256::new();
@@ -261,7 +265,9 @@ fn fingerprint_path(root: &Path, relative: &str) -> Result<String, String> {
             digest.update(&buffer[..count]);
         }
     } else {
-        return Err(format!("unsupported candidate entry (directory/submodule/special file): {relative:?}"));
+        return Err(format!(
+            "unsupported candidate entry (directory/submodule/special file): {relative:?}"
+        ));
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -293,10 +299,16 @@ pub(crate) fn policy_digest(
 ) -> Result<String, String> {
     let mut files = BTreeMap::new();
     let config = root.join("orchestrator.toml");
-    if !fs::symlink_metadata(&config).map_err(|error| error.to_string())?.is_file() {
+    if !fs::symlink_metadata(&config)
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
         return Err("orchestrator.toml must be a regular repository file".into());
     }
-    files.insert("orchestrator.toml".to_owned(), fingerprint_path(root, "orchestrator.toml")?);
+    files.insert(
+        "orchestrator.toml".to_owned(),
+        fingerprint_path(root, "orchestrator.toml")?,
+    );
     for argument in commands.iter().flatten() {
         let path = Path::new(argument);
         let path = if path.is_absolute() {
@@ -307,7 +319,9 @@ pub(crate) fn policy_digest(
         } else {
             path.strip_prefix(".").unwrap_or(path)
         };
-        let Some(relative) = path.to_str() else { continue };
+        let Some(relative) = path.to_str() else {
+            continue;
+        };
         if !safe_path(relative) {
             continue;
         }
@@ -317,7 +331,9 @@ pub(crate) fn policy_digest(
                 files.insert(relative.to_owned(), fingerprint_path(root, relative)?);
             }
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!("validation input {relative:?} is a symlink; explicit regular file required"));
+                return Err(format!(
+                    "validation input {relative:?} is a symlink; explicit regular file required"
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -376,7 +392,9 @@ fn verify_spec_and_policy(project_root: &Path, report: &ValidationRequest) -> Re
             .strip_prefix(&project.root)
             .map_err(|_| "task outside project")?,
     );
-    let workspace_task = workspace_task.canonicalize().map_err(|error| error.to_string())?;
+    let workspace_task = workspace_task
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
     if !workspace_task.starts_with(&report.workspace_path) {
         return Err("workspace task specification escaped the workspace".into());
     }
@@ -446,8 +464,8 @@ pub async fn admit_validate_commit(
         .map_err(|error| format!("resolve project root: {error}"))?;
     // Resolve the authoritative execution and re-read it under the same lock used
     // by execution. Caller-supplied requests are not trusted as evidence.
-    let _lock = RepositoryState::lock_repository(&project_root)
-        .map_err(|error| error.to_string())?;
+    let _lock =
+        RepositoryState::lock_repository(&project_root).map_err(|error| error.to_string())?;
     let mut state = RepositoryState::open(&project_root).map_err(|error| error.to_string())?;
     let authoritative = request_from_locked_state(&project_root, &report.execution_id, &state)?;
     if &authoritative != report {
@@ -489,7 +507,9 @@ pub async fn admit_validate_commit(
     }
     require_unstaged(&repository.root)?;
     if candidate_digest(&repository.root)? != report.candidate_sha256 {
-        return Err("candidate contents changed since agent completion; reconciliation required".into());
+        return Err(
+            "candidate contents changed since agent completion; reconciliation required".into(),
+        );
     }
 
     let candidate = git_text(&repository.root, &["rev-parse", "HEAD"])?;
@@ -498,7 +518,8 @@ pub async fn admit_validate_commit(
     let mut committed_results = Vec::new();
     let mut phase = "candidate";
     let result = async {
-        candidate_results = run_commands(&report.validation_commands, &repository.root, deadline).await;
+        candidate_results =
+            run_commands(&report.validation_commands, &repository.root, deadline).await;
         ensure_passed(&candidate_results, "candidate")?;
         check_snapshot(&repository.root, report)?;
         verify_spec_and_policy(&project_root, report)?;
@@ -517,9 +538,15 @@ pub async fn admit_validate_commit(
             let add_refs: Vec<_> = add_args.iter().map(String::as_str).collect();
             let added = git(&repository.root, &add_refs)?;
             if !added.status.success() {
-                return Err(format!("scoped git add failed: {}", String::from_utf8_lossy(&added.stderr)));
+                return Err(format!(
+                    "scoped git add failed: {}",
+                    String::from_utf8_lossy(&added.stderr)
+                ));
             }
-            let staged = git(&repository.root, &["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
+            let staged = git(
+                &repository.root,
+                &["diff", "--cached", "--name-only", "-z", "--no-renames"],
+            )?;
             if !staged.status.success() {
                 return Err("cannot inspect staged scope".into());
             }
@@ -529,7 +556,9 @@ pub async fn admit_validate_commit(
                 .filter(|path| !path.is_empty())
                 .map(str::to_owned)
                 .collect();
-            if staged_paths != reviewed || candidate_digest(&repository.root)? != report.candidate_sha256 {
+            if staged_paths != reviewed
+                || candidate_digest(&repository.root)? != report.candidate_sha256
+            {
                 return Err("staged candidate differs from the reviewed scope or contents".into());
             }
             check_snapshot(&repository.root, report)?;
@@ -537,13 +566,23 @@ pub async fn admit_validate_commit(
             let tree = git_text(&repository.root, &["write-tree"])?;
             let committed = git(
                 &repository.root,
-                &["commit", "-m", &format!("{}: validated task result", report.task_id)],
+                &[
+                    "commit",
+                    "-m",
+                    &format!("{}: validated task result", report.task_id),
+                ],
             )?;
             if !committed.status.success() {
-                return Err(format!("host commit failed: {}", String::from_utf8_lossy(&committed.stderr)));
+                return Err(format!(
+                    "host commit failed: {}",
+                    String::from_utf8_lossy(&committed.stderr)
+                ));
             }
             let head = git_text(&repository.root, &["rev-parse", "HEAD"])?;
-            let parents = git_text(&repository.root, &["rev-list", "--parents", "-n", "1", "HEAD"])?;
+            let parents = git_text(
+                &repository.root,
+                &["rev-list", "--parents", "-n", "1", "HEAD"],
+            )?;
             if head == candidate
                 || parents != format!("{head} {candidate}")
                 || git_text(&repository.root, &["rev-parse", "HEAD^{tree}"])? != tree
@@ -559,7 +598,8 @@ pub async fn admit_validate_commit(
         verify_spec_and_policy(&project_root, report)?;
         let commit_tree = git_text(&repository.root, &["rev-parse", "HEAD^{tree}"])?;
         phase = "post-commit";
-        committed_results = run_commands(&report.validation_commands, &repository.root, deadline).await;
+        committed_results =
+            run_commands(&report.validation_commands, &repository.root, deadline).await;
         ensure_passed(&committed_results, "post-commit")?;
         if !changed_paths(&repository.root)?.is_empty() {
             return Err("post-commit validation changed workspace state".into());
@@ -586,18 +626,24 @@ pub async fn admit_validate_commit(
         };
         let evidence_bytes = serde_json::to_vec(&evidence).map_err(|error| error.to_string())?;
         let evidence_id = format!("validation-{}", report.execution_id);
-        state.record_validation(ValidationRecord {
-            id: &evidence_id,
-            execution_id: &report.execution_id,
-            task_revision_id: &report.task_revision_id,
-            policy_revision: &report.validation_policy_sha256,
-            code_head: &commit_head,
-            command: "host-commit-and-independent-validation",
-            exit_code: Some(0),
-            evidence: &evidence_bytes,
-        }).map_err(|error| error.to_string())?;
-        Ok(ValidationOutcome::Validated { evidence_id, commit_head })
-    }.await;
+        state
+            .record_validation(ValidationRecord {
+                id: &evidence_id,
+                execution_id: &report.execution_id,
+                task_revision_id: &report.task_revision_id,
+                policy_revision: &report.validation_policy_sha256,
+                code_head: &commit_head,
+                command: "host-commit-and-independent-validation",
+                exit_code: Some(0),
+                evidence: &evidence_bytes,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(ValidationOutcome::Validated {
+            evidence_id,
+            commit_head,
+        })
+    }
+    .await;
     if let Err(error) = &result {
         let observed_head = git_text(&repository.root, &["rev-parse", "HEAD"]).ok();
         let evidence = serde_json::to_vec(&serde_json::json!({
@@ -610,14 +656,20 @@ pub async fn admit_validate_commit(
             "validation_policy_sha256": report.validation_policy_sha256,
             "candidate_commands": candidate_results,
             "committed_commands": committed_results,
-        })).map_err(|error| error.to_string())?;
-        state.record_validation_failure(&report.execution_id, &evidence)
+        }))
+        .map_err(|error| error.to_string())?;
+        state
+            .record_validation_failure(&report.execution_id, &evidence)
             .map_err(|failure| format!("{error}; failed to persist failure evidence: {failure}"))?;
     }
     result
 }
 
-pub(crate) fn verify_candidate_identity(root: &Path, branch: &str, head: &str) -> Result<(), String> {
+pub(crate) fn verify_candidate_identity(
+    root: &Path,
+    branch: &str,
+    head: &str,
+) -> Result<(), String> {
     if git_text(root, &["branch", "--show-current"])? != branch {
         return Err("workspace branch changed during validation".into());
     }

@@ -1,6 +1,10 @@
 //! Shared bounded terminal interaction for live probes and task execution.
 use crate::codex::{RequestDecision, UserInputAnswer, UserInputResponse};
-use std::{future::Future, io::{self, IsTerminal, Read, Write}, time::Duration};
+use std::{
+    future::Future,
+    io::{self, IsTerminal, Read, Write},
+    time::Duration,
+};
 
 pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDecision {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -19,7 +23,11 @@ pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDeci
                     .unwrap_or("unknown")
             );
             if request.method == "item/commandExecution/requestApproval" {
-                let Some(command) = request.params.get("command").and_then(serde_json::Value::as_str) else {
+                let Some(command) = request
+                    .params
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                else {
                     eprintln!("approval cancelled: command details unavailable");
                     return RequestDecision::Cancel;
                 };
@@ -30,7 +38,11 @@ pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDeci
                 eprintln!("file-change approval not supported; request cancelled");
                 return RequestDecision::Cancel;
             }
-            let Some(cwd) = request.params.get("cwd").and_then(serde_json::Value::as_str) else {
+            let Some(cwd) = request
+                .params
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+            else {
                 eprintln!("approval cancelled: working directory unavailable");
                 return RequestDecision::Cancel;
             };

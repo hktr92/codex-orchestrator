@@ -179,9 +179,9 @@ async fn later_execution_creates_a_separate_session_without_reusing_execution_id
     let first = fixture.run("cli-completed").await.unwrap();
     let blocked = fixture.run("cli-completed").await.unwrap_err();
     assert!(blocked.contains("unresolved execution"));
-    let request = codex_orchestrator::validation::request_from_state(
-        &fixture.root, &first.execution_id,
-    ).unwrap();
+    let request =
+        codex_orchestrator::validation::request_from_state(&fixture.root, &first.execution_id)
+            .unwrap();
     codex_orchestrator::validation::admit_validate_commit(
         &fixture.root,
         &request,
@@ -189,7 +189,9 @@ async fn later_execution_creates_a_separate_session_without_reusing_execution_id
             admitted: true,
             reviewed_paths: vec![],
         },
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let second = fixture.run("cli-completed").await.unwrap();
     assert_ne!(first.execution_id, second.execution_id);
     assert_ne!(first.attempt_id, second.attempt_id);
@@ -203,14 +205,29 @@ async fn later_execution_creates_a_separate_session_without_reusing_execution_id
 async fn another_task_cannot_take_over_an_unresolved_workspace() {
     let fixture = Fixture::new("");
     let original = std::fs::read_to_string(fixture.root.join("tasks/B1-0001.md")).unwrap();
-    std::fs::write(fixture.root.join("tasks/B1-0002.md"), original.replace("B1-0001", "B1-0002")).unwrap();
-    for args in [["add", "tasks/B1-0002.md"].as_slice(), ["commit", "-m", "second task"].as_slice()] {
-        let status = Command::new("git").arg("-C").arg(&fixture.root).args(args).status().unwrap();
+    std::fs::write(
+        fixture.root.join("tasks/B1-0002.md"),
+        original.replace("B1-0001", "B1-0002"),
+    )
+    .unwrap();
+    for args in [
+        ["add", "tasks/B1-0002.md"].as_slice(),
+        ["commit", "-m", "second task"].as_slice(),
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&fixture.root)
+            .args(args)
+            .status()
+            .unwrap();
         assert!(status.success());
     }
     let first = fixture.run("cli-completed").await.unwrap();
     assert_eq!(first.outcome, AgentOutcome::CompletedUnvalidated);
-    let blocked = fixture.run_task("B1-0002", "cli-completed-change").await.unwrap_err();
+    let blocked = fixture
+        .run_task("B1-0002", "cli-completed-change")
+        .await
+        .unwrap_err();
     assert!(blocked.contains("unresolved execution"));
     assert_eq!(fixture.state().count("executions").unwrap(), 1);
 }

@@ -116,7 +116,8 @@ fn main() {
                     if mode == "cli-completed-change" {
                         let cwd = std::path::Path::new(message["params"]["cwd"].as_str().unwrap());
                         std::fs::create_dir_all(cwd.join("src")).unwrap();
-                        std::fs::write(cwd.join("src/generated.rs"), "pub fn fixture() {}\n").unwrap();
+                        std::fs::write(cwd.join("src/generated.rs"), "pub fn fixture() {}\n")
+                            .unwrap();
                     }
                     let mut params = json!({"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}});
                     if mode == "cli-interrupted" {

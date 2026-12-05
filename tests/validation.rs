@@ -282,8 +282,10 @@ async fn no_change_is_explicit_and_unvalidated_or_unknown_outcomes_cannot_be_adm
     let no_change = Fixture::new("[]");
     let report = no_change.run("cli-completed").await.unwrap();
     let outcome = no_change.admit_async(&report, &[]).await.unwrap();
-    assert!(matches!(outcome, ValidationOutcome::Validated { commit_head, .. }
-        if commit_head == report.initial_head));
+    assert!(
+        matches!(outcome, ValidationOutcome::Validated { commit_head, .. }
+        if commit_head == report.initial_head)
+    );
     assert_eq!(no_change.state().count("validation_evidence").unwrap(), 1);
     assert_eq!(no_change.head(), report.initial_head);
 
@@ -345,8 +347,13 @@ async fn candidate_bytes_are_bound_to_the_execution_before_host_admission() {
     let fixture = Fixture::new("[]");
     let report = fixture.run("cli-completed-change").await.unwrap();
     std::fs::write(fixture.root.join("src/generated.rs"), "different bytes\n").unwrap();
-    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
-        .contains("candidate contents changed"));
+    assert!(
+        fixture
+            .admit_async(&report, &["src/generated.rs"])
+            .await
+            .unwrap_err()
+            .contains("candidate contents changed")
+    );
     assert_eq!(fixture.head(), report.initial_head);
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
 }
@@ -355,14 +362,29 @@ async fn candidate_bytes_are_bound_to_the_execution_before_host_admission() {
 async fn validation_cannot_rewrite_an_already_reviewed_path() {
     let fixture = Fixture::new("[[\"bash\",\"-c\",\"printf changed > src/generated.rs\"]]");
     let report = fixture.run("cli-completed-change").await.unwrap();
-    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
-        .contains("mutated reviewed"));
+    assert!(
+        fixture
+            .admit_async(&report, &["src/generated.rs"])
+            .await
+            .unwrap_err()
+            .contains("mutated reviewed")
+    );
     assert_eq!(fixture.head(), report.initial_head);
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
     assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
-    assert_eq!(fixture.state().execution_status(&report.execution_id).unwrap(),
-        Some(ExecutionStatus::ValidationFailed));
-    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.is_err());
+    assert_eq!(
+        fixture
+            .state()
+            .execution_status(&report.execution_id)
+            .unwrap(),
+        Some(ExecutionStatus::ValidationFailed)
+    );
+    assert!(
+        fixture
+            .admit_async(&report, &["src/generated.rs"])
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -373,8 +395,13 @@ async fn local_validator_script_change_invalidates_policy() {
     fixture.git(&["commit", "-m", "validator"]);
     let report = fixture.run("cli-completed-change").await.unwrap();
     std::fs::write(fixture.root.join("validate.sh"), "exit 1\n").unwrap();
-    assert!(fixture.admit_async(&report, &["src/generated.rs", "validate.sh"])
-        .await.unwrap_err().contains("policy changed"));
+    assert!(
+        fixture
+            .admit_async(&report, &["src/generated.rs", "validate.sh"])
+            .await
+            .unwrap_err()
+            .contains("policy changed")
+    );
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
 }
 
@@ -388,10 +415,19 @@ async fn commit_hook_cannot_add_unreviewed_content_to_verified_commit() {
     std::fs::create_dir_all(&hooks).unwrap();
     fixture.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
     let hook = hooks.join("pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\nprintf injected > injected.txt\ngit add injected.txt\n").unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nprintf injected > injected.txt\ngit add injected.txt\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
-        .contains("actual commit differs"));
+    assert!(
+        fixture
+            .admit_async(&report, &["src/generated.rs"])
+            .await
+            .unwrap_err()
+            .contains("actual commit differs")
+    );
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
     assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
 }
@@ -401,8 +437,18 @@ async fn previously_reconstructed_request_cannot_be_admitted_twice() {
     let fixture = Fixture::new("[]");
     let report = fixture.run("cli-completed").await.unwrap();
     let request = validation::request_from_state(&fixture.root, &report.execution_id).unwrap();
-    let admission = Admission { admitted: true, reviewed_paths: vec![] };
-    validation::admit_validate_commit(&fixture.root, &request, admission.clone()).await.unwrap();
-    assert!(validation::admit_validate_commit(&fixture.root, &request, admission).await.unwrap_err().contains("only agent_succeeded"));
+    let admission = Admission {
+        admitted: true,
+        reviewed_paths: vec![],
+    };
+    validation::admit_validate_commit(&fixture.root, &request, admission.clone())
+        .await
+        .unwrap();
+    assert!(
+        validation::admit_validate_commit(&fixture.root, &request, admission)
+            .await
+            .unwrap_err()
+            .contains("only agent_succeeded")
+    );
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 1);
 }

@@ -1,14 +1,9 @@
 use codex_orchestrator::{
-    codex::{
-        ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy, ThreadId,
-    },
+    codex::{ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy, ThreadId},
     controls,
     interaction::interactive_decision,
 };
-use std::{
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug)]
 struct ExitSignal(i32, String);
@@ -504,4 +499,3 @@ fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
-

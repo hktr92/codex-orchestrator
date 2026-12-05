@@ -149,8 +149,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     }
 
     let repository = GitRepository::discover(&project.root)?;
-    let _lock = RepositoryState::lock_repository(&project.root)
-        .map_err(|error| error.to_string())?;
+    let _lock =
+        RepositoryState::lock_repository(&project.root).map_err(|error| error.to_string())?;
     let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
     let workspace = repository.resolve_workspace(&project, task)?;
     if lock_state
@@ -160,7 +160,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             .has_unresolved_workspace_execution(&workspace.id, &workspace.path)
             .map_err(|error| error.to_string())?
     {
-        return Err("task or workspace has an unresolved execution; refusing an automatic replay".into());
+        return Err(
+            "task or workspace has an unresolved execution; refusing an automatic replay".into(),
+        );
     }
     workspace.verify_task_spec(&project, task)?;
     let preflight = run_preflight(
@@ -180,12 +182,11 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     }
 
     let command_timeout = project.config.runtime.command_timeout_seconds;
-    let validation_policy = crate::validation::policy_digest(
-        &project.root, &effective.validation, command_timeout,
-    )?;
-    if crate::validation::policy_digest(
-        &workspace.path, &effective.validation, command_timeout,
-    )? != validation_policy {
+    let validation_policy =
+        crate::validation::policy_digest(&project.root, &effective.validation, command_timeout)?;
+    if crate::validation::policy_digest(&workspace.path, &effective.validation, command_timeout)?
+        != validation_policy
+    {
         return Err("workspace validation policy differs from project policy".into());
     }
 
@@ -295,12 +296,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             task_revision_id: &revision_id,
             model: &effective.model,
             effort: &effective.effort,
-            policy: &policy_snapshot(
-                &effective,
-                interactive,
-                command_timeout,
-                &validation_policy,
-            ),
+            policy: &policy_snapshot(&effective, interactive, command_timeout, &validation_policy),
             code_head: Some(&current_head),
         })
         .map_err(|error| error.to_string())?;
@@ -616,7 +612,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                 return Err("workspace identity changed during execution".to_owned());
             }
             crate::validation::verify_candidate_identity(
-                &workspace.path, &workspace.branch, &workspace.head,
+                &workspace.path,
+                &workspace.branch,
+                &workspace.head,
             )?;
             crate::validation::require_unstaged(&workspace.path)?;
             crate::validation::candidate_digest(&workspace.path)
@@ -626,7 +624,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                 candidate = Some(digest);
                 outcome
             }
-            Err(error) => AgentOutcome::Unknown(format!("cannot bind completed candidate: {error}")),
+            Err(error) => {
+                AgentOutcome::Unknown(format!("cannot bind completed candidate: {error}"))
+            }
         }
     } else {
         outcome
@@ -670,10 +670,12 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         .transition_attempt(&attempt_id, attempt_status)
         .map_err(|error| error.to_string())?;
     if let Some(candidate) = candidate {
-        state.complete_candidate(&execution_id, &candidate)
+        state
+            .complete_candidate(&execution_id, &candidate)
             .map_err(|error| error.to_string())?;
     } else {
-        state.transition_execution(&execution_id, execution_status)
+        state
+            .transition_execution(&execution_id, execution_status)
             .map_err(|error| error.to_string())?;
     }
     Ok(report(
@@ -723,4 +725,3 @@ fn report(
         outcome,
     }
 }
-

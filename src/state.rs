@@ -590,8 +590,8 @@ impl RepositoryState {
             ExecutionStatus::parse,
             ExecutionStatus::permits,
         )?;
-        let mut policy: serde_json::Value = serde_json::from_str(&policy)
-            .map_err(|error| StateError::Git(error.to_string()))?;
+        let mut policy: serde_json::Value =
+            serde_json::from_str(&policy).map_err(|error| StateError::Git(error.to_string()))?;
         policy["candidate_sha256"] = serde_json::json!(digest);
         tx.execute(
             "UPDATE executions SET status='agent_succeeded', policy_snapshot=?2, updated_at=?3 WHERE id=?1",
