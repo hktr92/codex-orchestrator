@@ -36,12 +36,15 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("run") {
         return run_task(&args).await;
     }
+    if args.first().map(String::as_str) == Some("validate") {
+        return run_validation(&args).await;
+    }
     if matches!(args.first().map(String::as_str), Some("project" | "tasks")) {
         return run_inspection(&args);
     }
     if args.first().map(String::as_str) != Some("agent") {
         println!(
-            "codex-orchestrator {}\nUsage: agent doctor|models|probe [options]",
+            "codex-orchestrator {}\nUsage: run --task ID | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
             codex_orchestrator::VERSION
         );
         return Ok(());
@@ -343,6 +346,15 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     println!("task_id: {}", report.task_id);
     println!("execution_id: {}", report.execution_id);
+    println!("workspace_id: {}", report.workspace_id);
+    println!("workspace_path: {}", report.workspace_path.display());
+    println!("branch: {}", report.branch);
+    println!("initial_head: {}", report.initial_head);
+    println!("spec_sha256: {}", report.spec_sha256);
+    println!(
+        "validation_policy_sha256: {}",
+        report.validation_policy_sha256
+    );
     println!("attempt_id: {}", report.attempt_id);
     println!("session_id: {}", report.session_id);
     println!(
@@ -374,6 +386,51 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 5,
                 "agent blocked on required input".into(),
             )));
+        }
+    }
+    Ok(())
+}
+
+async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if !args.iter().any(|arg| arg == "--admit") {
+        return Err("validate requires explicit --admit after reviewing the candidate diff".into());
+    }
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let project_root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let execution_id = value("--execution").ok_or("validate requires --execution ID")?;
+    let request = codex_orchestrator::validation::request_from_state(&project_root, &execution_id)?;
+    let reviewed_paths = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--scope")
+        .map(|pair| pair[1].clone())
+        .collect();
+    match codex_orchestrator::validation::admit_validate_commit(
+        project_root,
+        &request,
+        codex_orchestrator::validation::Admission {
+            admitted: true,
+            reviewed_paths,
+        },
+    )
+    .await?
+    {
+        codex_orchestrator::validation::ValidationOutcome::Validated {
+            evidence_id,
+            commit_head,
+        } => {
+            println!("outcome: validated");
+            println!("evidence_id: {evidence_id}");
+            println!("commit_head: {commit_head}");
+        }
+        codex_orchestrator::validation::ValidationOutcome::NoChanges => {
+            println!("outcome: no-changes");
         }
     }
     Ok(())

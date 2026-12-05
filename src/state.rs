@@ -188,6 +188,21 @@ pub struct ValidationRecord<'a> {
     pub evidence: &'a [u8],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationContext {
+    pub execution_id: String,
+    pub status: String,
+    pub project_root: String,
+    pub workspace_id: String,
+    pub workspace_path: String,
+    pub branch: String,
+    pub initial_head: String,
+    pub policy_snapshot: String,
+    pub task_id: String,
+    pub task_revision_id: String,
+    pub spec_sha256: String,
+}
+
 pub struct RepositoryState {
     paths: RepositoryPaths,
     connection: Connection,
@@ -465,6 +480,30 @@ impl RepositoryState {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn validation_context(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<ValidationContext>, StateError> {
+        let context = self.connection.query_row(
+            "SELECT e.id,e.status,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1",
+            [execution_id],
+            |row| Ok(ValidationContext {
+                execution_id: row.get(0)?,
+                status: row.get(1)?,
+                project_root: row.get(2)?,
+                workspace_id: row.get(3)?,
+                workspace_path: row.get(4)?,
+                branch: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                initial_head: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                task_id: row.get(7)?,
+                task_revision_id: row.get(8)?,
+                spec_sha256: row.get(9)?,
+                policy_snapshot: row.get(10)?,
+            }),
+        ).optional()?;
+        Ok(context)
     }
 
     pub fn execution_status(&self, id: &str) -> Result<Option<ExecutionStatus>, StateError> {

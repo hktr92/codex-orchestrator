@@ -26,6 +26,7 @@ pub mod execution;
 pub mod preflight;
 pub mod project;
 pub mod state;
+pub mod validation;
 pub mod workspace;
 
 /// Current crate version.

@@ -47,6 +47,15 @@ pub struct RunReport {
     pub session_id: String,
     pub provider_session_id: Option<String>,
     pub provider_turn_id: Option<String>,
+    pub workspace_path: PathBuf,
+    pub workspace_id: String,
+    pub branch: String,
+    pub initial_head: String,
+    pub task_revision_id: String,
+    pub spec_sha256: String,
+    pub validation_policy_sha256: String,
+    pub validation_commands: Vec<Vec<String>>,
+    pub validation_timeout_seconds: u64,
     pub outcome: AgentOutcome,
 }
 
@@ -99,7 +108,11 @@ fn usage_snapshot(value: Option<&crate::codex::UsageBreakdown>) -> UsageSnapshot
     })
 }
 
-fn policy_snapshot(effective: &EffectiveTask, interactive: bool) -> String {
+fn policy_snapshot(
+    effective: &EffectiveTask,
+    interactive: bool,
+    validation_timeout_seconds: u64,
+) -> String {
     let approval = if interactive && effective.approval_mode == "on-request" {
         "on-request"
     } else {
@@ -110,8 +123,20 @@ fn policy_snapshot(effective: &EffectiveTask, interactive: bool) -> String {
         "network_access":effective.network,
         "approval_policy":approval,
         "mode": if approval == "never" { "unattended" } else { "interactive" },
+        "validation_policy_sha256":validation_policy_digest(&effective.validation, validation_timeout_seconds),
+        "validation_commands":effective.validation,
+        "validation_timeout_seconds":validation_timeout_seconds,
     })
     .to_string()
+}
+
+fn validation_policy_digest(commands: &[Vec<String>], timeout_seconds: u64) -> String {
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "argv": commands,
+        "timeout_seconds": timeout_seconds,
+    }))
+    .expect("serializing validation policy is infallible");
+    format!("{:x}", sha2::Sha256::digest(canonical))
 }
 
 /// Execute one selected task. The executable path is the narrow runtime injection point used by
@@ -199,6 +224,12 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     let session_id = new_id("session");
     let turn_record_id = new_id("provider-turn");
     let current_head = workspace.head.clone();
+    let report_context = ReportContext {
+        workspace: &workspace,
+        task,
+        effective: &effective,
+        validation_timeout_seconds: project.config.runtime.request_timeout_seconds,
+    };
     if !state
         .record_exists("projects", &project_id)
         .map_err(|error| error.to_string())?
@@ -251,7 +282,11 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             task_revision_id: &revision_id,
             model: &effective.model,
             effort: &effective.effort,
-            policy: &policy_snapshot(&effective, interactive),
+            policy: &policy_snapshot(
+                &effective,
+                interactive,
+                project.config.runtime.request_timeout_seconds,
+            ),
             code_head: Some(&current_head),
         })
         .map_err(|error| error.to_string())?;
@@ -299,12 +334,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                 .transition_execution(&execution_id, ExecutionStatus::Unknown)
                 .map_err(|e| e.to_string())?;
             return Ok(report(
-                &task.metadata.id,
-                execution_id,
-                attempt_id,
-                session_id,
-                None,
-                None,
+                (execution_id, attempt_id, session_id),
+                (None, None),
+                report_context,
                 AgentOutcome::Unknown(error.to_string()),
             ));
         }
@@ -352,12 +384,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                 )
                 .map_err(|e| e.to_string())?;
             return Ok(report(
-                &task.metadata.id,
-                execution_id,
-                attempt_id,
-                session_id,
-                None,
-                None,
+                (execution_id, attempt_id, session_id),
+                (None, None),
+                report_context,
                 if unknown {
                     AgentOutcome::Unknown(error.to_string())
                 } else {
@@ -411,12 +440,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                 )
                 .map_err(|e| e.to_string())?;
             return Ok(report(
-                &task.metadata.id,
-                execution_id,
-                attempt_id,
-                session_id,
-                provider_session_id,
-                None,
+                (execution_id, attempt_id, session_id),
+                (provider_session_id, None),
+                report_context,
                 if unknown {
                     AgentOutcome::Unknown(error.to_string())
                 } else {
@@ -580,32 +606,51 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         .transition_execution(&execution_id, execution_status)
         .map_err(|error| error.to_string())?;
     Ok(report(
-        &task.metadata.id,
-        execution_id,
-        attempt_id,
-        session_id,
-        provider_session_id,
-        Some(turn_id.0),
+        (execution_id, attempt_id, session_id),
+        (provider_session_id, Some(turn_id.0)),
+        report_context,
         outcome,
     ))
 }
 
+#[derive(Clone, Copy)]
+struct ReportContext<'a> {
+    workspace: &'a crate::workspace::Workspace,
+    task: &'a TaskSpec,
+    effective: &'a EffectiveTask,
+    validation_timeout_seconds: u64,
+}
+
 fn report(
-    task_id: &str,
-    execution_id: String,
-    attempt_id: String,
-    session_id: String,
-    provider_session_id: Option<String>,
-    provider_turn_id: Option<String>,
+    ids: (String, String, String),
+    provider_ids: (Option<String>, Option<String>),
+    context: ReportContext<'_>,
     outcome: AgentOutcome,
 ) -> RunReport {
+    let (execution_id, attempt_id, session_id) = ids;
+    let (provider_session_id, provider_turn_id) = provider_ids;
     RunReport {
-        task_id: task_id.into(),
+        task_id: context.task.metadata.id.clone(),
         execution_id,
         attempt_id,
         session_id,
         provider_session_id,
         provider_turn_id,
+        workspace_path: context.workspace.path.clone(),
+        workspace_id: context.workspace.id.clone(),
+        branch: context.workspace.branch.clone(),
+        initial_head: context.workspace.head.clone(),
+        task_revision_id: format!(
+            "revision-{}-{}",
+            context.task.metadata.id, context.task.sha256
+        ),
+        spec_sha256: context.task.sha256.clone(),
+        validation_policy_sha256: validation_policy_digest(
+            &context.effective.validation,
+            context.validation_timeout_seconds,
+        ),
+        validation_commands: context.effective.validation.clone(),
+        validation_timeout_seconds: context.validation_timeout_seconds,
         outcome,
     }
 }
