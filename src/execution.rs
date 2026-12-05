@@ -122,6 +122,8 @@ fn policy_snapshot(
         "never"
     };
     serde_json::json!({
+        "model":effective.model,
+        "effort":effective.effort,
         "sandbox":"workspace-write",
         "network_access":effective.network,
         "approval_policy":approval,
@@ -697,6 +699,299 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         report_context,
         outcome,
     ))
+}
+
+pub struct ReconcileOptions {
+    pub project_root: PathBuf,
+    pub execution_id: String,
+    pub codex_executable: PathBuf,
+    pub reviewed_candidate_sha256: Option<String>,
+}
+
+fn git_text(path: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .map_err(|error| format!("spawn git {}: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|_| "git returned non-UTF-8 output".into())
+}
+
+/// Reconcile a recorded turn from provider history without starting a model turn.
+pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
+    let root = options
+        .project_root
+        .canonicalize()
+        .map_err(|error| format!("resolve project root: {error}"))?;
+    let project = Project::load(&root)?;
+    let repository = GitRepository::discover(&root)?;
+    let _lock = RepositoryState::lock_repository(&root).map_err(|error| error.to_string())?;
+    let mut state = RepositoryState::open(&root).map_err(|error| error.to_string())?;
+    let context = state
+        .recovery_context(&options.execution_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "execution {} has no provider turn history",
+                options.execution_id
+            )
+        })?;
+    let reject = |state: &mut RepositoryState, message: String| -> Result<String, String> {
+        let evidence = serde_json::json!({"result":"rejected","reason":message,"execution_id":options.execution_id});
+        state
+            .record_reconciliation_rejection(&options.execution_id, evidence.to_string().as_bytes())
+            .map_err(|error| error.to_string())?;
+        Err(message)
+    };
+    if context.status != "running" && context.status != "unknown" {
+        return reject(
+            &mut state,
+            format!("execution status {} is not recoverable", context.status),
+        );
+    }
+    if context.project_root != root.to_string_lossy() {
+        return reject(
+            &mut state,
+            "project root differs from recorded execution".into(),
+        );
+    }
+    let task = project
+        .tasks
+        .iter()
+        .find(|task| task.metadata.id == context.task_id)
+        .ok_or_else(|| "recorded task is not present in the current project".to_owned())?;
+    if task.bytes != context.spec_bytes {
+        return reject(
+            &mut state,
+            "task specification bytes differ from the recorded revision".into(),
+        );
+    }
+    if context.task_revision_id != format!("revision-{}-{}", task.metadata.id, task.sha256) {
+        return reject(
+            &mut state,
+            "task revision identity differs from exact task bytes".into(),
+        );
+    }
+    if repository.common_dir != state.paths().common_dir {
+        return reject(
+            &mut state,
+            "repository common directory differs from recorded state".into(),
+        );
+    }
+    let workspace_path = PathBuf::from(&context.workspace_path)
+        .canonicalize()
+        .map_err(|error| format!("resolve recorded workspace: {error}"))?;
+    let workspace_repo = GitRepository::discover(&workspace_path)?;
+    if workspace_repo.common_dir != repository.common_dir {
+        return reject(
+            &mut state,
+            "workspace belongs to a different Git repository".into(),
+        );
+    }
+    let branch = git_text(&workspace_path, &["branch", "--show-current"])?;
+    let head = git_text(&workspace_path, &["rev-parse", "HEAD"])?;
+    if branch != context.branch || head != context.initial_head {
+        return reject(
+            &mut state,
+            "workspace branch or initial HEAD changed; preserving candidate".into(),
+        );
+    }
+    let spec_path = task
+        .path
+        .strip_prefix(&project.root)
+        .map_err(|_| "task specification is outside project root".to_owned())?;
+    let workspace_spec = workspace_path.join(spec_path);
+    if std::fs::read(&workspace_spec)
+        .map_err(|error| format!("read workspace task spec: {error}"))?
+        != context.spec_bytes
+    {
+        return reject(
+            &mut state,
+            "workspace task specification differs from recorded bytes".into(),
+        );
+    }
+    let Some(provider_session_id) = context.provider_session_id.as_deref() else {
+        return reject(
+            &mut state,
+            "provider session id is unknown; remote reconciliation is blocked".into(),
+        );
+    };
+    let Some(provider_turn_id) = context.provider_turn_id.as_deref() else {
+        return reject(
+            &mut state,
+            "provider turn id is unknown; remote reconciliation is blocked".into(),
+        );
+    };
+    let policy: Value = serde_json::from_str(&context.policy_snapshot)
+        .map_err(|error| format!("invalid stored policy snapshot: {error}"))?;
+    let effective = project.effective(task, None, None)?;
+    let policy_digest = policy
+        .get("validation_policy_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "stored validation policy digest is missing".to_owned())?;
+    let command_timeout = project.config.runtime.command_timeout_seconds;
+    let project_policy =
+        crate::validation::policy_digest(&project.root, &effective.validation, command_timeout)?;
+    let workspace_policy =
+        crate::validation::policy_digest(&workspace_path, &effective.validation, command_timeout)?;
+    if policy_digest != project_policy || policy_digest != workspace_policy {
+        return reject(
+            &mut state,
+            "validation policy revision differs from the recorded execution".into(),
+        );
+    }
+    let model = policy
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "stored model policy is missing; reconciliation is blocked".to_owned())?
+        .to_owned();
+    let network_access = policy
+        .get("network_access")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "stored network policy is missing".to_owned())?;
+    let mode = if policy.get("approval_policy").and_then(Value::as_str) == Some("on-request") {
+        ApprovalMode::Interactive
+    } else {
+        ApprovalMode::Unattended
+    };
+    let provider_policy = RuntimePolicy {
+        mode,
+        network_access,
+        cwd: workspace_path.clone(),
+        model,
+    };
+    let mut runtime_config = controls::default_config(&options.codex_executable, &workspace_path);
+    runtime_config.startup_timeout =
+        Duration::from_secs(project.config.runtime.startup_timeout_seconds);
+    runtime_config.request_timeout =
+        Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    runtime_config.shutdown_timeout =
+        Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
+    let adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            return reject(
+                &mut state,
+                format!("runtime history connection failed: {error}"),
+            );
+        }
+    };
+    let history = match adapter
+        .read_thread(&ThreadId(provider_session_id.to_owned()))
+        .await
+    {
+        Ok(history) => history,
+        Err(error) => {
+            let _ = adapter.shutdown().await;
+            return reject(&mut state, format!("thread/read failed: {error}"));
+        }
+    };
+    let _ = adapter.shutdown().await;
+    if history
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str)
+        != Some("idle")
+    {
+        return reject(
+            &mut state,
+            "provider thread is active or its idle status is missing".into(),
+        );
+    }
+    let Some(turns) = history.pointer("/thread/turns").and_then(Value::as_array) else {
+        return reject(
+            &mut state,
+            "provider thread/read omitted turn history".into(),
+        );
+    };
+    let Some(turn) = turns
+        .iter()
+        .find(|turn| turn.get("id").and_then(Value::as_str) == Some(provider_turn_id))
+    else {
+        return reject(
+            &mut state,
+            "recorded provider turn is absent from thread history; absence is not failure".into(),
+        );
+    };
+    let Some(status) = turn.get("status").and_then(Value::as_str) else {
+        return reject(&mut state, "recorded provider turn has no status".into());
+    };
+    if !matches!(status, "completed" | "failed" | "interrupted") {
+        return reject(
+            &mut state,
+            format!("provider turn status {status:?} is not terminal"),
+        );
+    }
+    if options.reviewed_candidate_sha256.is_some() && status != "completed" {
+        return reject(
+            &mut state,
+            "candidate review can bind only a completed provider turn".into(),
+        );
+    }
+    let observed_candidate = if status == "completed" {
+        if let Err(error) = crate::validation::require_unstaged(&workspace_path) {
+            return reject(
+                &mut state,
+                format!("candidate has staged changes or cannot be inspected: {error}"),
+            );
+        }
+        match crate::validation::candidate_digest(&workspace_path) {
+            Ok(digest) => Some(digest),
+            Err(error) => {
+                return reject(&mut state, format!("cannot fingerprint candidate: {error}"));
+            }
+        }
+    } else {
+        None
+    };
+    if let (Some(reviewed), Some(observed)) = (
+        options.reviewed_candidate_sha256.as_deref(),
+        observed_candidate.as_deref(),
+    ) && reviewed != observed
+    {
+        return reject(
+            &mut state,
+            format!("reviewed candidate fingerprint mismatch: observed {observed}"),
+        );
+    }
+    let candidate_digest = if options.reviewed_candidate_sha256.is_some() {
+        observed_candidate.clone()
+    } else {
+        None
+    };
+    let provenance = serde_json::json!({
+        "provider":"codex-app-server","method":"thread/read",
+        "provider_session_id":provider_session_id,"provider_turn_id":provider_turn_id,
+        "thread_status":"idle","turn_status":status,"workspace_id":context.workspace_id,
+        "branch":branch,"initial_head":head,"task_revision_id":context.task_revision_id,
+        "observed_candidate_sha256":observed_candidate,"candidate_reviewed":candidate_digest.is_some(),
+        "observed_at_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+    }).to_string();
+    state
+        .reconcile_terminal(
+            &context,
+            status,
+            candidate_digest.as_deref(),
+            provenance.as_bytes(),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(if status == "completed" && candidate_digest.is_none() {
+        format!(
+            "provider turn completed; candidate remains unknown. Review the diff, then use --review-candidate-sha256 {}",
+            observed_candidate.as_deref().unwrap_or("unavailable")
+        )
+    } else {
+        format!("reconciled provider turn as {status}")
+    })
 }
 
 #[derive(Clone, Copy)]

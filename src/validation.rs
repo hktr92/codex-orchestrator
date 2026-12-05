@@ -75,9 +75,12 @@ fn request_from_locked_state(
         .validation_context(execution_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("execution {execution_id} was not found"))?;
-    if context.status != "agent_succeeded" {
+    if !matches!(
+        context.status.as_str(),
+        "agent_succeeded" | "validation_failed"
+    ) {
         return Err(format!(
-            "execution outcome is {}; only agent_succeeded can be validated",
+            "execution outcome is {}; only agent_succeeded or validation_failed can be validated",
             context.status
         ));
     }

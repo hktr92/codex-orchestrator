@@ -35,6 +35,12 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("validate") {
         return run_validation(&args).await;
     }
+    if args.first().map(String::as_str) == Some("reconcile") {
+        return run_reconcile(&args).await;
+    }
+    if args.first().map(String::as_str) == Some("sessions") {
+        return run_sessions_inspection(&args);
+    }
     if matches!(args.first().map(String::as_str), Some("project" | "tasks")) {
         return run_inspection(&args);
     }
@@ -43,7 +49,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .is_none_or(|arg| matches!(arg.as_str(), "help" | "--help"))
     {
         println!(
-            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] | tasks list|show|status|plan | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
+            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] | tasks list|show|status|plan | sessions --task ID | reconcile --execution ID [--review-candidate-sha256 SHA256] | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
             codex_orchestrator::VERSION
         );
         return Ok(());
@@ -540,6 +546,42 @@ fn print_plan(plan: &codex_orchestrator::scheduler::TaskPlan) {
     );
 }
 
+async fn run_reconcile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_flags(
+        args,
+        &[
+            "--root",
+            "--execution",
+            "--codex",
+            "--review-candidate-sha256",
+        ],
+        &[],
+    )?;
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let project_root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let execution_id = value("--execution").ok_or("reconcile requires --execution ID")?;
+    let codex_executable = value("--codex")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "codex".into());
+    let result =
+        codex_orchestrator::execution::reconcile(codex_orchestrator::execution::ReconcileOptions {
+            project_root,
+            execution_id,
+            codex_executable,
+            reviewed_candidate_sha256: value("--review-candidate-sha256"),
+        })
+        .await?;
+    println!("{result}");
+    Ok(())
+}
+
 async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if !args.iter().any(|arg| arg == "--admit") {
         return Err("validate requires explicit --admit after reviewing the candidate diff".into());
@@ -577,6 +619,57 @@ async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error
             println!("outcome: validated");
             println!("evidence_id: {evidence_id}");
             println!("commit_head: {commit_head}");
+        }
+    }
+    Ok(())
+}
+
+fn run_sessions_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_flags(args, &["--root", "--task"], &[])?;
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let task_id = value("--task").ok_or("sessions requires --task ID")?;
+    let project = codex_orchestrator::project::Project::load(&root)?;
+    if !project.tasks.iter().any(|task| task.metadata.id == task_id) {
+        return Err("unknown task ID".into());
+    }
+    let Some(state) = codex_orchestrator::state::RepositoryState::open_read_only(&project.root)?
+    else {
+        println!("no runner state database; no session records for {task_id}");
+        return Ok(());
+    };
+    let executions = state.task_execution_ids(&task_id)?;
+    if executions.is_empty() {
+        println!("no session records for {task_id}");
+        return Ok(());
+    }
+    for id in executions {
+        if let Some(session) = state.recovery_context(&id)? {
+            println!("execution_id: {}", session.execution_id);
+            println!("status: {}", session.status);
+            println!("workspace_id: {}", session.workspace_id);
+            println!("workspace_path: {}", session.workspace_path);
+            println!("initial_head: {}", session.initial_head);
+            println!("task_revision_id: {}", session.task_revision_id);
+            println!("runtime_session_id: {}", session.runtime_session_id);
+            println!(
+                "provider_session_id: {}",
+                session.provider_session_id.as_deref().unwrap_or("unknown")
+            );
+            println!("attempt_id: {}", session.attempt_id);
+            println!(
+                "provider_turn_id: {}",
+                session.provider_turn_id.as_deref().unwrap_or("unknown")
+            );
+            println!("runtime_status: {}", session.runtime_status);
+            println!("turn_status: {}", session.turn_status);
         }
     }
     Ok(())

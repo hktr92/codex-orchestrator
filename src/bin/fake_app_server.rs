@@ -88,6 +88,28 @@ fn main() {
         if mode.starts_with("cli-") {
             let id = message["id"].clone();
             match method {
+                "thread/read" => {
+                    let thread_status = if mode == "cli-reconcile-active" {
+                        "active"
+                    } else {
+                        "idle"
+                    };
+                    let turns = if mode == "cli-reconcile-missing" {
+                        json!([])
+                    } else {
+                        let status = if mode == "cli-reconcile-failed" {
+                            "failed"
+                        } else if mode == "cli-reconcile-interrupted" {
+                            "interrupted"
+                        } else {
+                            "completed"
+                        };
+                        json!([{"id":"turn_cli","status":status,"items":[]}])
+                    };
+                    emit(
+                        json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"],"status":{"type":thread_status},"turns":turns}}}),
+                    );
+                }
                 "model/list" => emit(
                     json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}]}}),
                 ),

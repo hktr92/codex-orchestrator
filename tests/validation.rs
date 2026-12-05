@@ -201,6 +201,45 @@ async fn scope_must_match_exact_changes_and_validation_failure_never_commits() {
 }
 
 #[tokio::test]
+async fn failed_candidate_validation_can_be_explicitly_retried_without_losing_failure_evidence() {
+    let fixture = Fixture::new("[[\"bash\",\"-c\",\"test -f .git/info/recovery-pass\"]]");
+    let report = fixture.run("cli-completed-change").await.unwrap();
+    assert!(
+        fixture
+            .admit_async(&report, &["src/generated.rs"])
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
+    assert_eq!(
+        fixture
+            .state()
+            .execution_status(&report.execution_id)
+            .unwrap(),
+        Some(ExecutionStatus::ValidationFailed)
+    );
+    std::fs::write(
+        fixture.root.join(".git/info/recovery-pass"),
+        "allow retry\\n",
+    )
+    .unwrap();
+    let outcome = fixture
+        .admit_async(&report, &["src/generated.rs"])
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ValidationOutcome::Validated { .. }));
+    assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(), 1);
+    assert_eq!(
+        fixture
+            .state()
+            .execution_status(&report.execution_id)
+            .unwrap(),
+        Some(ExecutionStatus::Validated)
+    );
+}
+
+#[tokio::test]
 async fn failed_post_commit_validation_leaves_commit_without_verified_evidence() {
     let fixture =
         Fixture::new("[[\"bash\",\"-c\",\"test \\\"$(git log -1 --format=%s)\\\" = fixture\"]]");

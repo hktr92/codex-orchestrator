@@ -99,6 +99,25 @@ shutdown_timeout_seconds = 2
         result
     }
 
+    async fn reconcile(
+        &self,
+        execution_id: &str,
+        mode: &str,
+        reviewed_candidate_sha256: Option<&str>,
+    ) -> Result<String, String> {
+        let _guard = RUNTIME_ENV.lock().await;
+        unsafe { std::env::set_var("FAKE_APP_SERVER_MODE", mode) };
+        let result = execution::reconcile(execution::ReconcileOptions {
+            project_root: self.root.clone(),
+            execution_id: execution_id.to_owned(),
+            codex_executable: PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server")),
+            reviewed_candidate_sha256: reviewed_candidate_sha256.map(str::to_owned),
+        })
+        .await;
+        unsafe { std::env::remove_var("FAKE_APP_SERVER_MODE") };
+        result
+    }
+
     fn state(&self) -> RepositoryState {
         RepositoryState::open_common_dir(&self.common).unwrap()
     }
@@ -173,6 +192,57 @@ async fn cancelled_required_input_and_unknown_terminal_do_not_report_success() {
     let retry = unknown.run("cli-completed").await.unwrap_err();
     assert!(retry.contains("refusing an automatic replay"));
     assert_eq!(unknown.state().count("runtime_sessions").unwrap(), 1);
+}
+
+#[tokio::test]
+async fn non_model_reconciliation_requires_terminal_idle_history_and_keeps_unreviewed_candidate_unknown()
+ {
+    let fixture = Fixture::new("");
+    let report = fixture.run("cli-unknown").await.unwrap();
+    let result = fixture
+        .reconcile(&report.execution_id, "cli-reconcile-completed", None)
+        .await
+        .unwrap();
+    assert!(result.contains("candidate remains unknown"));
+    let fingerprint = result.rsplit(' ').next().unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    fixture
+        .reconcile(
+            &report.execution_id,
+            "cli-reconcile-completed",
+            Some(fingerprint),
+        )
+        .await
+        .unwrap();
+    let state = fixture.state();
+    assert_eq!(
+        state.execution_status(&report.execution_id).unwrap(),
+        Some(ExecutionStatus::AgentSucceeded)
+    );
+    assert_eq!(state.reconciliation_event_count().unwrap(), 2);
+    assert!(
+        state
+            .has_unresolved_workspace_execution(&report.workspace_id, &report.workspace_path)
+            .unwrap()
+    );
+
+    let blocked = Fixture::new("");
+    let report = blocked.run("cli-unknown").await.unwrap();
+    assert!(
+        blocked
+            .reconcile(&report.execution_id, "cli-reconcile-active", None)
+            .await
+            .unwrap_err()
+            .contains("active")
+    );
+    assert_eq!(blocked.state().reconciliation_event_count().unwrap(), 1);
+    assert_eq!(
+        blocked
+            .state()
+            .execution_status(&report.execution_id)
+            .unwrap(),
+        Some(ExecutionStatus::Unknown)
+    );
 }
 
 #[tokio::test]

@@ -1,8 +1,9 @@
 //! Shared bounded terminal interaction for live probes and task execution.
 use crate::codex::{RequestDecision, UserInputAnswer, UserInputResponse};
+#[cfg(test)]
+use std::future::Future;
 use std::{
-    future::Future,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     time::Duration,
 };
 
@@ -113,15 +114,35 @@ pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDeci
     }
 }
 
-async fn prompt_line(prompt: &'static str) -> Option<String> {
-    wait_for_input(Duration::from_secs(60), async move {
-        tokio::task::spawn_blocking(move || prompt_line_bounded(prompt))
-            .await
-            .ok()?
-    })
-    .await
+struct CancelInput(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for CancelInput {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
+async fn prompt_line(prompt: &'static str) -> Option<String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelInput(Arc::clone(&cancelled));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let worker = tokio::task::spawn_blocking(move || prompt_line_bounded(&worker_cancelled));
+    match tokio::time::timeout(Duration::from_secs(60), worker).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => None,
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
 async fn wait_for_input<F>(wait: Duration, input: F) -> Option<String>
 where
     F: Future<Output = Option<String>>,
@@ -130,9 +151,19 @@ where
 }
 
 #[cfg(unix)]
-fn prompt_line_bounded(prompt: &str) -> Option<String> {
+fn prompt_line_bounded(cancelled: &std::sync::atomic::AtomicBool) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let stdin = io::stdin();
+    prompt_line_from_fd(stdin.as_raw_fd(), cancelled, Duration::from_secs(60))
+}
+
+#[cfg(unix)]
+fn prompt_line_from_fd(
+    fd: i32,
+    cancelled: &std::sync::atomic::AtomicBool,
+    timeout: Duration,
+) -> Option<String> {
     use std::{
-        os::fd::AsRawFd,
         os::raw::{c_int, c_short},
         time::Instant,
     };
@@ -144,27 +175,25 @@ fn prompt_line_bounded(prompt: &str) -> Option<String> {
     }
     unsafe extern "C" {
         fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        fn read(fd: c_int, buffer: *mut std::ffi::c_void, count: usize) -> isize;
     }
     const POLLIN: c_short = 1;
-
-    eprint!("{prompt}");
-    let _ = io::stderr().flush();
-    let stdin = io::stdin();
-    let fd = stdin.as_raw_fd();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    const MAX_LINE: usize = 64 * 1024;
+    let deadline = Instant::now() + timeout;
     let mut line = Vec::new();
     loop {
-        if Instant::now() >= deadline {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+            // Drop bytes queued for this prompt so a later question cannot inherit a partial line.
+            let _ = unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
             return None;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let millis = remaining.as_millis().clamp(1, 1000) as c_int;
+        let millis = remaining.as_millis().clamp(1, 100) as c_int;
         let mut descriptor = PollFd {
             fd,
             events: POLLIN,
             revents: 0,
         };
-        // poll only waits for input readiness; reading happens only after the descriptor is ready.
         let ready = unsafe { poll(&mut descriptor, 1, millis) };
         if ready < 0 {
             return None;
@@ -172,8 +201,13 @@ fn prompt_line_bounded(prompt: &str) -> Option<String> {
         if ready == 0 {
             continue;
         }
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
+            return None;
+        }
         let mut byte = [0u8; 1];
-        if io::stdin().read_exact(&mut byte).is_err() {
+        let count = unsafe { read(fd, byte.as_mut_ptr().cast(), 1) };
+        if count != 1 {
             return None;
         }
         if byte[0] == b'\n' {
@@ -182,7 +216,7 @@ fn prompt_line_bounded(prompt: &str) -> Option<String> {
         if byte[0] != b'\r' {
             line.push(byte[0]);
         }
-        if line.len() > 64 * 1024 {
+        if line.len() > MAX_LINE {
             return None;
         }
     }
@@ -192,7 +226,7 @@ fn prompt_line_bounded(prompt: &str) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn prompt_line_bounded(_prompt: &str) -> Option<String> {
+fn prompt_line_bounded(_cancelled: &std::sync::atomic::AtomicBool) -> Option<String> {
     None
 }
 
@@ -205,5 +239,100 @@ mod tests {
     async fn timed_out_interactive_input_resolves_to_cancel() {
         let answer = wait_for_input(Duration::from_millis(5), future::pending()).await;
         assert_eq!(answer, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_reads_one_line_without_buffering_the_next_prompt() {
+        use std::{ffi::c_char, os::fd::FromRawFd, sync::atomic::AtomicBool};
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut::<c_char>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        let master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let bytes = b"yes\nlater\n";
+        assert_eq!(
+            unsafe {
+                libc::write(
+                    std::os::fd::AsRawFd::as_raw_fd(&master),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                )
+            },
+            bytes.len() as isize
+        );
+        let cancelled = AtomicBool::new(false);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&slave);
+        assert_eq!(
+            super::prompt_line_from_fd(fd, &cancelled, Duration::from_secs(1)).as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            super::prompt_line_from_fd(fd, &cancelled, Duration::from_secs(1)).as_deref(),
+            Some("later")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_partial_line_times_out_and_next_prompt_has_no_lingering_reader() {
+        use std::{ffi::c_char, os::fd::FromRawFd, sync::atomic::AtomicBool};
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut::<c_char>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        let master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let partial = b"partial";
+        assert_eq!(
+            unsafe {
+                libc::write(
+                    std::os::fd::AsRawFd::as_raw_fd(&master),
+                    partial.as_ptr().cast(),
+                    partial.len(),
+                )
+            },
+            partial.len() as isize
+        );
+        let cancelled = AtomicBool::new(false);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&slave);
+        assert_eq!(
+            super::prompt_line_from_fd(fd, &cancelled, Duration::from_millis(30)),
+            None
+        );
+        let next = b"next\n";
+        assert_eq!(
+            unsafe {
+                libc::write(
+                    std::os::fd::AsRawFd::as_raw_fd(&master),
+                    next.as_ptr().cast(),
+                    next.len(),
+                )
+            },
+            next.len() as isize
+        );
+        assert_eq!(
+            super::prompt_line_from_fd(fd, &cancelled, Duration::from_secs(1)).as_deref(),
+            Some("next")
+        );
     }
 }

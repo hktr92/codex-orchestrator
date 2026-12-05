@@ -9,7 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug)]
 pub enum StateError {
@@ -203,6 +203,28 @@ pub struct ValidationContext {
     pub spec_sha256: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryContext {
+    pub execution_id: String,
+    pub status: String,
+    pub project_root: String,
+    pub workspace_id: String,
+    pub workspace_path: String,
+    pub branch: String,
+    pub initial_head: String,
+    pub task_id: String,
+    pub task_revision_id: String,
+    pub spec_bytes: Vec<u8>,
+    pub policy_snapshot: String,
+    pub runtime_session_id: String,
+    pub provider_session_id: Option<String>,
+    pub attempt_id: String,
+    pub provider_turn_record_id: String,
+    pub provider_turn_id: Option<String>,
+    pub runtime_status: String,
+    pub turn_status: String,
+}
+
 pub struct RepositoryState {
     paths: RepositoryPaths,
     connection: Connection,
@@ -213,6 +235,25 @@ impl RepositoryState {
     pub fn open(repository: impl AsRef<Path>) -> Result<Self, StateError> {
         let common_dir = git_common_dir(repository.as_ref())?;
         Self::open_common_dir(common_dir)
+    }
+
+    /// Open an existing repository state database without creating directories or migrating it.
+    pub fn open_read_only(repository: impl AsRef<Path>) -> Result<Option<Self>, StateError> {
+        let common_dir = git_common_dir(repository.as_ref())?;
+        let state_dir = common_dir.join("orchestrator-task-state");
+        let database = state_dir.join("runtime.sqlite3");
+        if !database.is_file() {
+            return Ok(None);
+        }
+        let paths = RepositoryPaths {
+            common_dir,
+            state_dir,
+            database: database.clone(),
+            lock: database.parent().unwrap().join("runner.lock"),
+        };
+        let connection =
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Some(Self { paths, connection }))
     }
 
     /// Open against an already-resolved common directory; useful for deterministic isolated tests.
@@ -459,8 +500,10 @@ impl RepositoryState {
             )
             .optional()?;
         if let Some(exit_code) = record.exit_code
-            && current.as_deref().and_then(ExecutionStatus::parse)
-                != Some(ExecutionStatus::AgentSucceeded)
+            && !matches!(
+                current.as_deref().and_then(ExecutionStatus::parse),
+                Some(ExecutionStatus::AgentSucceeded | ExecutionStatus::ValidationFailed)
+            )
         {
             return Err(StateError::InvalidTransition {
                 entity: "execution",
@@ -640,6 +683,141 @@ impl RepositoryState {
             |row| row.get(0),
         )?)
     }
+
+    pub fn recovery_context(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<RecoveryContext>, StateError> {
+        Ok(self.connection.query_row(
+            "SELECT e.id,e.status,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1",
+            [execution_id],
+            |row| Ok(RecoveryContext {
+                execution_id: row.get(0)?, status: row.get(1)?, project_root: row.get(2)?,
+                workspace_id: row.get(3)?, workspace_path: row.get(4)?, branch: row.get(5)?,
+                initial_head: row.get(6)?, task_id: row.get(7)?, task_revision_id: row.get(8)?,
+                spec_bytes: row.get(9)?, policy_snapshot: row.get(10)?, runtime_session_id: row.get(11)?,
+                provider_session_id: row.get(12)?, attempt_id: row.get(13)?,
+                provider_turn_record_id: row.get(14)?, provider_turn_id: row.get(15)?,
+                runtime_status: row.get(16)?, turn_status: row.get(17)?,
+            }),
+        ).optional()?)
+    }
+
+    pub fn task_execution_ids(&self, task_id: &str) -> Result<Vec<String>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT e.id FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE tr.task_id=?1 ORDER BY e.created_at,e.id",
+        )?;
+        let rows = statement.query_map([task_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    /// Reconcile one exact stored turn from non-model provider history. A completed turn becomes
+    /// agent_succeeded only when the caller supplied a digest after explicit candidate review.
+    pub fn reconcile_terminal(
+        &mut self,
+        context: &RecoveryContext,
+        provider_status: &str,
+        candidate_digest: Option<&str>,
+        provenance: &[u8],
+    ) -> Result<(), StateError> {
+        if !matches!(provider_status, "completed" | "failed" | "interrupted") {
+            return Err(StateError::Git(
+                "provider history has no recognized terminal status".into(),
+            ));
+        }
+        let tx = self.connection.transaction()?;
+        let current: (String, String, String, String, String, String, Option<String>, String) = tx.query_row(
+            "SELECT e.status,rs.id,rs.status,a.id,a.status,pt.id,pt.provider_turn_id,pt.status FROM executions e JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1",
+            [&context.execution_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
+        )?;
+        let (execution_status, attempt_status) = match provider_status {
+            "completed" if candidate_digest.is_some() => ("agent_succeeded", "succeeded"),
+            "completed" => ("unknown", "unknown"),
+            "failed" => ("agent_failed", "failed"),
+            "interrupted" => ("interrupted", "interrupted"),
+            _ => unreachable!(),
+        };
+        let session_status_matches =
+            current.2 == "running" || current.2 == "unknown" || current.2 == provider_status;
+        let turn_status_matches =
+            current.7 == "running" || current.7 == "unknown" || current.7 == provider_status;
+        let attempt_status_matches =
+            current.4 == "running" || current.4 == "unknown" || current.4 == attempt_status;
+        if current.1 != context.runtime_session_id
+            || current.3 != context.attempt_id
+            || current.5 != context.provider_turn_record_id
+            || current.6 != context.provider_turn_id
+            || !matches!(current.0.as_str(), "running" | "unknown")
+            || !session_status_matches
+            || !turn_status_matches
+            || !attempt_status_matches
+        {
+            return Err(StateError::Git(
+                "stored execution lineage changed or is not recoverable".into(),
+            ));
+        }
+        let now = now_ms()?;
+        tx.execute(
+            "UPDATE provider_turns SET status=?2,updated_at=?3 WHERE id=?1",
+            params![context.provider_turn_record_id, provider_status, now],
+        )?;
+        tx.execute(
+            "UPDATE runtime_sessions SET status=?2,updated_at=?3 WHERE id=?1",
+            params![context.runtime_session_id, provider_status, now],
+        )?;
+        tx.execute(
+            "UPDATE attempts SET status=?2,updated_at=?3 WHERE id=?1",
+            params![context.attempt_id, attempt_status, now],
+        )?;
+        if let Some(digest) = candidate_digest {
+            let mut policy: serde_json::Value = serde_json::from_str(&context.policy_snapshot)
+                .map_err(|error| StateError::Git(error.to_string()))?;
+            policy["candidate_sha256"] = serde_json::json!(digest);
+            tx.execute(
+                "UPDATE executions SET status=?2,policy_snapshot=?3,updated_at=?4 WHERE id=?1",
+                params![
+                    context.execution_id,
+                    execution_status,
+                    policy.to_string(),
+                    now
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE executions SET status=?2,updated_at=?3 WHERE id=?1",
+                params![context.execution_id, execution_status, now],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO reconciliation_events(id,execution_id,action,provenance,created_at) VALUES (?1,?2,'terminal-history',?3,?4)",
+            params![format!("reconcile-{now}"), context.execution_id, provenance, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_reconciliation_rejection(
+        &mut self,
+        execution_id: &str,
+        provenance: &[u8],
+    ) -> Result<(), StateError> {
+        let now = now_ms()?;
+        self.connection.execute(
+            "INSERT INTO reconciliation_events(id,execution_id,action,provenance,created_at) VALUES (?1,?2,'rejected',?3,?4)",
+            params![format!("reconcile-{now}"), execution_id, provenance, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn reconciliation_event_count(&self) -> Result<i64, StateError> {
+        Ok(self
+            .connection
+            .query_row("SELECT count(*) FROM reconciliation_events", [], |row| {
+                row.get(0)
+            })?)
+    }
 }
 
 fn transition<T: Copy>(
@@ -718,7 +896,7 @@ fn transition_row<T: Copy>(
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), StateError> {
-    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let mut version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(StateError::Git(format!(
             "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
@@ -729,13 +907,23 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         tx.execute_batch(SCHEMA_V1)?;
         tx.pragma_update(None, "user_version", 1)?;
         tx.commit()?;
+        version = 1;
     }
     if version < 2 {
         let tx = connection.transaction()?;
         tx.execute_batch(
             "CREATE TABLE validation_failures(execution_id TEXT PRIMARY KEY REFERENCES executions(id), evidence BLOB NOT NULL, created_at INTEGER NOT NULL);",
         )?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+        version = 2;
+    }
+    if version < 3 {
+        let tx = connection.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE reconciliation_events(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id), action TEXT NOT NULL, provenance BLOB NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX reconciliation_events_execution ON reconciliation_events(execution_id, created_at);",
+        )?;
+        tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
     Ok(())
@@ -1088,6 +1276,64 @@ mod tests {
             fixture.state.execution_status("execution-1").unwrap(),
             Some(ExecutionStatus::Running)
         );
+    }
+
+    #[test]
+    fn reconciliation_binds_terminal_history_and_requires_candidate_review_for_success() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        let context = fixture
+            .state
+            .recovery_context("execution-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            context.provider_session_id.as_deref(),
+            Some("provider-session-real-id")
+        );
+        assert_eq!(
+            context.provider_turn_id.as_deref(),
+            Some("provider-turn-real-id")
+        );
+        fixture
+            .state
+            .reconcile_terminal(&context, "completed", None, b"provider-history")
+            .unwrap();
+        assert_eq!(
+            fixture.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::Unknown)
+        );
+        assert_eq!(fixture.state.reconciliation_event_count().unwrap(), 1);
+
+        let mut reviewed = Fixture::new();
+        reviewed.record_chain();
+        reviewed
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        let context = reviewed
+            .state
+            .recovery_context("execution-1")
+            .unwrap()
+            .unwrap();
+        reviewed
+            .state
+            .reconcile_terminal(
+                &context,
+                "completed",
+                Some("candidate-sha"),
+                b"reviewed-provider-history",
+            )
+            .unwrap();
+        assert_eq!(
+            reviewed.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::AgentSucceeded)
+        );
+        assert_eq!(reviewed.state.reconciliation_event_count().unwrap(), 1);
     }
 
     #[test]
