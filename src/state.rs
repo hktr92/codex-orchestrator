@@ -562,10 +562,11 @@ impl RepositoryState {
     pub fn has_unresolved_workspace_execution(
         &self,
         workspace_id: &str,
+        workspace_path: &Path,
     ) -> Result<bool, StateError> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions WHERE workspace_id=?1 AND status IN ('running','unknown','agent_succeeded','validation_failed'))",
-            [workspace_id],
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE (w.id=?1 OR w.path=?2) AND e.status IN ('running','unknown','agent_succeeded','validation_failed'))",
+            params![workspace_id, workspace_path.to_string_lossy().as_ref()],
             |row| row.get(0),
         )?)
     }

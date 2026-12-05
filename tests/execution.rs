@@ -80,11 +80,15 @@ shutdown_timeout_seconds = 2
     }
 
     async fn run(&self, mode: &str) -> Result<execution::RunReport, String> {
+        self.run_task("B1-0001", mode).await
+    }
+
+    async fn run_task(&self, task_id: &str, mode: &str) -> Result<execution::RunReport, String> {
         let _guard = RUNTIME_ENV.lock().await;
         unsafe { std::env::set_var("FAKE_APP_SERVER_MODE", mode) };
         let result = execution::run(RunOptions {
             project_root: self.root.clone(),
-            task_id: "B1-0001".into(),
+            task_id: task_id.into(),
             codex_executable: PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server")),
             interactive: false,
         })
@@ -193,4 +197,20 @@ async fn later_execution_creates_a_separate_session_without_reusing_execution_id
     let state = fixture.state();
     assert_eq!(state.count("runtime_sessions").unwrap(), 2);
     assert_eq!(state.count("provider_turns").unwrap(), 2);
+}
+
+#[tokio::test]
+async fn another_task_cannot_take_over_an_unresolved_workspace() {
+    let fixture = Fixture::new("");
+    let original = std::fs::read_to_string(fixture.root.join("tasks/B1-0001.md")).unwrap();
+    std::fs::write(fixture.root.join("tasks/B1-0002.md"), original.replace("B1-0001", "B1-0002")).unwrap();
+    for args in [["add", "tasks/B1-0002.md"].as_slice(), ["commit", "-m", "second task"].as_slice()] {
+        let status = Command::new("git").arg("-C").arg(&fixture.root).args(args).status().unwrap();
+        assert!(status.success());
+    }
+    let first = fixture.run("cli-completed").await.unwrap();
+    assert_eq!(first.outcome, AgentOutcome::CompletedUnvalidated);
+    let blocked = fixture.run_task("B1-0002", "cli-completed-change").await.unwrap_err();
+    assert!(blocked.contains("unresolved execution"));
+    assert_eq!(fixture.state().count("executions").unwrap(), 1);
 }

@@ -157,7 +157,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         .has_unresolved_task_execution(&task.metadata.id)
         .map_err(|error| error.to_string())?
         || lock_state
-            .has_unresolved_workspace_execution(&workspace.id)
+            .has_unresolved_workspace_execution(&workspace.id, &workspace.path)
             .map_err(|error| error.to_string())?
     {
         return Err("task or workspace has an unresolved execution; refusing an automatic replay".into());
@@ -231,7 +231,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         && effective.approval_mode == "on-request"
         && std::io::IsTerminal::is_terminal(&std::io::stdin());
 
-    // Keep a dedicated state connection for lifecycle writes while lock_state owns the shared lock.
+    // Keep a dedicated state connection while the repository-wide guard remains held.
     let mut state = RepositoryState::open(&workspace.path).map_err(|error| error.to_string())?;
     let project_id = format!(
         "project-{:x}",
@@ -366,7 +366,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             Some(id)
         }
         Err(error) => {
-            let unknown = matches!(error, crate::codex::AdapterError::UnknownOutcome(_));
+            let unknown = adapter.outcome_uncertain()
+                || matches!(error, crate::codex::AdapterError::UnknownOutcome(_));
             let status = if unknown {
                 RuntimeStatus::Unknown
             } else {
@@ -422,7 +423,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             turn
         }
         Err(error) => {
-            let unknown = matches!(error, crate::codex::AdapterError::UnknownOutcome(_));
+            let unknown = adapter.outcome_uncertain()
+                || matches!(error, crate::codex::AdapterError::UnknownOutcome(_));
             let status = if unknown {
                 RuntimeStatus::Unknown
             } else {
@@ -471,6 +473,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     let mut last_usage = UsageSnapshot::default();
     let mut cumulative_usage = UsageSnapshot::default();
     let mut unresolved_critical = false;
+    let mut provider_terminal = None;
     let idle_timeout = Duration::from_secs(project.config.runtime.turn_idle_timeout_seconds);
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(project.config.runtime.turn_timeout_seconds);
@@ -497,8 +500,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                         }
                     }
                 }).await;
-                break match terminal {
-                    Ok(Some(TurnStatus::Interrupted)) => AgentOutcome::Interrupted,
+                provider_terminal = terminal.ok().flatten();
+                break match &provider_terminal {
+                    Some(TurnStatus::Interrupted) => AgentOutcome::Interrupted,
                     _ => AgentOutcome::Unknown("interrupt was requested but matching interrupted terminal evidence was not observed".into()),
                 };
             }
@@ -570,6 +574,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                     unresolved_critical = true;
                     continue;
                 }
+                provider_terminal = Some(result.status.clone());
                 break match result.status {
                     TurnStatus::Completed if adapter.input_blocked() => AgentOutcome::BlockedInput,
                     TurnStatus::Completed if unresolved_critical => AgentOutcome::Unknown(
@@ -589,6 +594,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         }
     };
     let shutdown = adapter.shutdown().await;
+    if provider_terminal.is_none() {
+        provider_terminal = shutdown.terminal_status.clone();
+    }
     let outcome = if shutdown.terminal_status == Some(TurnStatus::Interrupted) {
         AgentOutcome::Interrupted
     } else if outcome == AgentOutcome::CompletedUnvalidated
@@ -623,7 +631,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     } else {
         outcome
     };
-    let (runtime_status, attempt_status, execution_status) = match &outcome {
+    let (fallback_status, attempt_status, execution_status) = match &outcome {
         AgentOutcome::CompletedUnvalidated => (
             RuntimeStatus::Completed,
             AttemptStatus::Succeeded,
@@ -644,6 +652,13 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             AttemptStatus::Unknown,
             ExecutionStatus::Unknown,
         ),
+    };
+    // The provider may have completed even when the candidate or host outcome is unsafe.
+    let runtime_status = match provider_terminal {
+        Some(TurnStatus::Completed) => RuntimeStatus::Completed,
+        Some(TurnStatus::Failed) => RuntimeStatus::Failed,
+        Some(TurnStatus::Interrupted) => RuntimeStatus::Interrupted,
+        _ => fallback_status,
     };
     state
         .transition_provider_turn(&turn_record_id, runtime_status)

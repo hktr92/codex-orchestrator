@@ -149,9 +149,8 @@ impl Drop for Fixture {
 #[tokio::test]
 async fn explicit_scope_commit_and_exact_head_evidence_complete_the_fake_runtime_flow() {
     let fixture = Fixture::new("[]");
-    let report = fixture.run("cli-completed").await.unwrap();
+    let report = fixture.run("cli-completed-change").await.unwrap();
     assert_eq!(report.outcome, AgentOutcome::CompletedUnvalidated);
-    fixture.change();
     let outcome = fixture
         .admit_async(&report, &["src/generated.rs"])
         .await
@@ -159,10 +158,7 @@ async fn explicit_scope_commit_and_exact_head_evidence_complete_the_fake_runtime
     let ValidationOutcome::Validated {
         evidence_id,
         commit_head,
-    } = outcome
-    else {
-        panic!("expected validation")
-    };
+    } = outcome;
     assert_eq!(
         fixture
             .state()
@@ -388,11 +384,25 @@ async fn commit_hook_cannot_add_unreviewed_content_to_verified_commit() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("[]");
     let report = fixture.run("cli-completed-change").await.unwrap();
-    let hook = fixture.common.join("hooks/pre-commit");
+    let hooks = fixture.common.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    fixture.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let hook = hooks.join("pre-commit");
     std::fs::write(&hook, "#!/bin/sh\nprintf injected > injected.txt\ngit add injected.txt\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
         .contains("actual commit differs"));
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
     assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
+}
+
+#[tokio::test]
+async fn previously_reconstructed_request_cannot_be_admitted_twice() {
+    let fixture = Fixture::new("[]");
+    let report = fixture.run("cli-completed").await.unwrap();
+    let request = validation::request_from_state(&fixture.root, &report.execution_id).unwrap();
+    let admission = Admission { admitted: true, reviewed_paths: vec![] };
+    validation::admit_validate_commit(&fixture.root, &request, admission.clone()).await.unwrap();
+    assert!(validation::admit_validate_commit(&fixture.root, &request, admission).await.unwrap_err().contains("only agent_succeeded"));
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(), 1);
 }

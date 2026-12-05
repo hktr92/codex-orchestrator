@@ -543,8 +543,9 @@ pub async fn admit_validate_commit(
                 return Err(format!("host commit failed: {}", String::from_utf8_lossy(&committed.stderr)));
             }
             let head = git_text(&repository.root, &["rev-parse", "HEAD"])?;
+            let parents = git_text(&repository.root, &["rev-list", "--parents", "-n", "1", "HEAD"])?;
             if head == candidate
-                || git_text(&repository.root, &["rev-parse", "HEAD^"])? != candidate
+                || parents != format!("{head} {candidate}")
                 || git_text(&repository.root, &["rev-parse", "HEAD^{tree}"])? != tree
             {
                 return Err("actual commit differs from the reviewed staged tree or parent".into());

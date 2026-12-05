@@ -123,7 +123,7 @@ pub(crate) async fn run_command(
         Ok(Err(error)) => (None, Some(format!("wait failed: {error}"))),
         Err(_) => {
             terminate_group(child_id, &mut child);
-            let _ = child.wait().await;
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
             (
                 None,
                 Some(format!(
@@ -152,9 +152,23 @@ pub(crate) async fn run_command(
             (
                 Vec::new(),
                 Vec::new(),
-                Some("command output streams did not close before timeout".into()),
+                error.or_else(|| Some("command output streams did not close before timeout".into())),
             )
         }
+    };
+    // A shell may exit successfully while a background child has closed its pipes.
+    // The command must not be allowed to leave that process group running.
+    #[cfg(unix)]
+    let error = if let Some(pid) = child_id {
+        let remaining = unsafe { libc::kill(-(pid as i32), 0) };
+        if remaining == 0 {
+            terminate_group(child_id, &mut child);
+            error.or_else(|| Some("command left descendants running".into()))
+        } else {
+            error
+        }
+    } else {
+        error
     };
     PreflightCommandResult {
         argv: argv.to_vec(),
@@ -583,5 +597,26 @@ mod tests {
         .await;
         assert!(!mutation.passed);
         assert!(mutation.error.unwrap().contains("left workspace dirty"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bounded_command_regressions {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_capture_is_bounded_even_for_large_streams() {
+        let argv = vec!["sh".into(), "-c".into(), "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2".into()];
+        let result = run_command(&argv, Path::new("."), Duration::from_secs(5)).await;
+        assert!(result.error.is_none(), "{result:?}");
+        assert_eq!(result.stdout.len(), MAX_OUTPUT_BYTES);
+        assert_eq!(result.stderr.len(), MAX_OUTPUT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn closed_output_does_not_allow_a_background_process_to_escape() {
+        let argv = vec!["sh".into(), "-c".into(), "sleep 5 </dev/null >/dev/null 2>&1 & exit 0".into()];
+        let result = run_command(&argv, Path::new("."), Duration::from_secs(1)).await;
+        assert!(result.error.as_deref().is_some_and(|error| error.contains("descendants")), "{result:?}");
     }
 }

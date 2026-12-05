@@ -23,9 +23,12 @@ validation = [["bash", "scripts/validate.sh"]]
 startup_timeout_seconds = 10
 request_timeout_seconds = 30
 shutdown_timeout_seconds = 3
+command_timeout_seconds = 900
+turn_idle_timeout_seconds = 600
+turn_timeout_seconds = 7200
 ```
 
-Timeouts must be positive and no greater than 300, 3600 and 60 seconds respectively. Each command is an argv array; empty command arrays and empty argv elements are rejected. Project preflight/validation arrays are followed by the corresponding task arrays, preserving order. Task model and effort are the baseline; project defaults are used by later lifecycle policy when task metadata omits a value. Explicit `tasks show --model/--effort` overrides win for inspection. Network and approval are explicit project policy and are not widened by task metadata or CLI inspection overrides. Supported effort labels are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
+Startup, RPC request and shutdown timeouts must be positive and no greater than 300, 3600 and 60 seconds respectively. Command (per argv), turn idle and absolute turn timeouts default to 900, 600 and 7200 seconds when omitted, with a maximum of 86400 seconds and idle <= absolute turn. Validation never inherits the RPC request budget. Each command is an argv array; empty command arrays and empty argv elements are rejected. Project preflight/validation arrays are followed by the corresponding task arrays, preserving order. Task model and effort are the baseline; project defaults are used by later lifecycle policy when task metadata omits a value. Explicit `tasks show --model/--effort` overrides win for inspection. Network and approval are explicit project policy and are not widened by task metadata or CLI inspection overrides. Supported effort labels are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
 
 Tasks are only top-level `tasks/*.md` files, with `README.md` excluded. Their existing EPS frontmatter remains a JSON object bounded by `---` lines. The filename stem must equal the `B#-NNNN` metadata ID or begin with that ID followed by a nonempty `-slug`. IDs and dependencies must be unique/known; self-dependencies and duplicate dependency entries fail. Validation must contain at least one command. General cycle detection belongs to B2.
 

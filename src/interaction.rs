@@ -30,13 +30,11 @@ pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDeci
                 eprintln!("file-change approval not supported; request cancelled");
                 return RequestDecision::Cancel;
             }
-            if let Some(cwd) = request
-                .params
-                .get("cwd")
-                .and_then(serde_json::Value::as_str)
-            {
-                eprintln!("working directory: {cwd:?}");
-            }
+            let Some(cwd) = request.params.get("cwd").and_then(serde_json::Value::as_str) else {
+                eprintln!("approval cancelled: working directory unavailable");
+                return RequestDecision::Cancel;
+            };
+            eprintln!("working directory: {cwd:?}");
             match prompt_line("Accept this request? [y]es/[n]o/[c]ancel: ")
                 .await
                 .as_deref()
@@ -60,7 +58,7 @@ pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDeci
                     return RequestDecision::Cancel;
                 };
                 eprintln!(
-                    "{}: {}",
+                    "{:?}: {:?}",
                     question
                         .get("header")
                         .and_then(serde_json::Value::as_str)
@@ -77,7 +75,7 @@ pub async fn interactive_decision(request: &crate::ServerRequest) -> RequestDeci
                     for option in options {
                         if let Some(label) = option.get("label").and_then(serde_json::Value::as_str)
                         {
-                            eprintln!("  {label}");
+                            eprintln!("  {label:?}");
                         }
                     }
                 }
