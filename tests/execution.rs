@@ -91,6 +91,8 @@ shutdown_timeout_seconds = 2
             task_id: task_id.into(),
             codex_executable: PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server")),
             interactive: false,
+            model_override: None,
+            effort_override: None,
         })
         .await;
         unsafe { std::env::remove_var("FAKE_APP_SERVER_MODE") };

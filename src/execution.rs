@@ -28,6 +28,8 @@ pub struct RunOptions {
     pub task_id: String,
     pub codex_executable: PathBuf,
     pub interactive: bool,
+    pub model_override: Option<String>,
+    pub effort_override: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,19 +142,30 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         .iter()
         .find(|task| task.metadata.id == options.task_id)
         .ok_or_else(|| format!("selected task {} was not found", options.task_id))?;
-    let effective = project.effective(task, None, None)?;
-    if !task.metadata.depends_on.is_empty() {
-        return Err(
-            "selected task has dependencies that this single-task runner cannot reconcile yet"
-                .into(),
-        );
-    }
+    let effective = project.effective(
+        task,
+        options.model_override.as_deref(),
+        options.effort_override.as_deref(),
+    )?;
 
     let repository = GitRepository::discover(&project.root)?;
     let _lock =
         RepositoryState::lock_repository(&project.root).map_err(|error| error.to_string())?;
     let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
     let workspace = repository.resolve_workspace(&project, task)?;
+    let target_branch = if workspace.branch.is_empty() {
+        None
+    } else {
+        Some(workspace.branch.as_str())
+    };
+    let evidence = crate::scheduler::EvidenceStore::open(&workspace.path)?;
+    crate::scheduler::require_ready(
+        &project,
+        &task.metadata.id,
+        &workspace.path,
+        target_branch,
+        &evidence,
+    )?;
     if lock_state
         .has_unresolved_task_execution(&task.metadata.id)
         .map_err(|error| error.to_string())?

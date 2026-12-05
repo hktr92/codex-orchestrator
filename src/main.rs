@@ -29,18 +29,27 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("run") {
         return run_task(&args).await;
     }
+    if args.first().map(String::as_str) == Some("next") {
+        return run_next(&args).await;
+    }
     if args.first().map(String::as_str) == Some("validate") {
         return run_validation(&args).await;
     }
     if matches!(args.first().map(String::as_str), Some("project" | "tasks")) {
         return run_inspection(&args);
     }
-    if args.first().map(String::as_str) != Some("agent") {
+    if args
+        .first()
+        .is_none_or(|arg| matches!(arg.as_str(), "help" | "--help"))
+    {
         println!(
-            "codex-orchestrator {}\nUsage: run --task ID | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
+            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] | tasks list|show|status|plan | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
             codex_orchestrator::VERSION
         );
         return Ok(());
+    }
+    if args.first().map(String::as_str) != Some("agent") {
+        return Err("unknown command; use --help".into());
     }
     let command = args.get(1).map(String::as_str).unwrap_or("help");
     if command == "help" || command == "--help" {
@@ -323,6 +332,11 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|index| args.get(index + 1))
             .cloned()
     };
+    validate_flags(
+        args,
+        &["--root", "--task", "--codex", "--model", "--effort"],
+        &["--interactive"],
+    )?;
     let project_root = value("--root")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
@@ -335,6 +349,8 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         task_id,
         codex_executable,
         interactive: args.iter().any(|arg| arg == "--interactive"),
+        model_override: value("--model"),
+        effort_override: value("--effort"),
     })
     .await?;
     println!("task_id: {}", report.task_id);
@@ -382,6 +398,146 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+async fn run_next(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_flags(
+        args,
+        &["--root", "--model", "--effort"],
+        &["--dry-run", "--interactive"],
+    )?;
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let project = codex_orchestrator::project::Project::load(&root)?;
+    let repository = codex_orchestrator::workspace::GitRepository::discover(&project.root)?;
+    let branch_output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repository.root)
+        .args(["branch", "--show-current"])
+        .output()?;
+    if !branch_output.status.success() {
+        return Err("git branch --show-current failed while planning".into());
+    }
+    let branch = String::from_utf8(branch_output.stdout)?.trim().to_owned();
+    let store = codex_orchestrator::scheduler::EvidenceStore::open(&repository.root)?;
+    let planning_branch = (project.config.workspace.strategy == "existing-checkout"
+        && !branch.is_empty())
+    .then_some(branch.as_str());
+    let plan =
+        codex_orchestrator::scheduler::plan(&project, &repository.root, planning_branch, &store)?;
+    if args.iter().any(|arg| arg == "--dry-run") {
+        print_plan(&plan);
+        return Ok(());
+    }
+    let Some(task_id) = plan.next else {
+        return Err(if plan.all_done {
+            "all tasks are already validated".into()
+        } else {
+            "no-ready task; inspect tasks plan output for dependency and execution blockers".into()
+        });
+    };
+    println!("selected task: {task_id}");
+    run_task(
+        &[
+            vec!["run".to_owned()],
+            vec!["--root".to_owned(), project.root.display().to_string()],
+            vec!["--task".to_owned(), task_id],
+            value("--model")
+                .map(|v| vec!["--model".into(), v])
+                .unwrap_or_default(),
+            value("--effort")
+                .map(|v| vec!["--effort".into(), v])
+                .unwrap_or_default(),
+            if args.iter().any(|a| a == "--interactive") {
+                vec!["--interactive".into()]
+            } else {
+                Vec::new()
+            },
+        ]
+        .concat(),
+    )
+    .await
+}
+
+fn validate_flags(args: &[String], valued: &[&str], switches: &[&str]) -> Result<(), String> {
+    validate_flags_from(args, 1, valued, switches)
+}
+
+fn validate_flags_from(
+    args: &[String],
+    start: usize,
+    valued: &[&str],
+    switches: &[&str],
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut index = start;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate flag {flag}"));
+        }
+        if switches.contains(&flag) {
+            index += 1;
+            continue;
+        }
+        if valued.contains(&flag) {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            if value.starts_with("--") || value.trim().is_empty() {
+                return Err(format!("{flag} requires a nonempty value"));
+            }
+            index += 2;
+            continue;
+        }
+        return Err(format!("unknown flag {flag}"));
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &codex_orchestrator::scheduler::TaskPlan) {
+    for (id, status) in &plan.tasks {
+        let state = if status
+            .blocked_reasons
+            .iter()
+            .any(|reason| reason.contains("unresolved execution status"))
+        {
+            "blocked"
+        } else if status.validated {
+            "validated"
+        } else if status.eligible {
+            "ready"
+        } else {
+            "blocked"
+        };
+        println!(
+            "{id} {state}{}",
+            if status.blocked_reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", status.blocked_reasons.join("; "))
+            }
+        );
+    }
+    println!("eligible: {}", plan.eligible_ids.join(","));
+    println!("next: {}", plan.next.as_deref().unwrap_or("none"));
+    println!(
+        "state: {}",
+        if plan.all_done {
+            "all-done"
+        } else if plan.next.is_none() {
+            "no-ready"
+        } else {
+            "pending"
+        }
+    );
 }
 
 async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -438,10 +594,17 @@ fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     if action == "help" || action == "--help" {
         println!(
-            "project show [--root DIR] | tasks list [--root DIR] | tasks show ID [--root DIR] [--model MODEL] [--effort EFFORT]"
+            "project show [--root DIR] | tasks list|show|status|plan [--root DIR] [--model MODEL] [--effort EFFORT]"
         );
         return Ok(());
     }
+    let (flag_start, valued_flags): (usize, &[&str]) = match (command, action) {
+        ("project", "show") => (2, &["--root"]),
+        ("tasks", "show") => (3, &["--root", "--model", "--effort"]),
+        ("tasks", "list" | "status" | "plan") => (2, &["--root"]),
+        _ => return Err("expected project show or tasks list|show|status|plan".into()),
+    };
+    validate_flags_from(args, flag_start, valued_flags, &[])?;
     let root = value("--root")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
@@ -494,6 +657,29 @@ fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("preflight={:?}", effective.preflight);
             println!("validation={:?}", effective.validation);
+        }
+        ("tasks", "status" | "plan") => {
+            let repository = codex_orchestrator::workspace::GitRepository::discover(&project.root)?;
+            let branch_output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repository.root)
+                .args(["branch", "--show-current"])
+                .output()?;
+            if !branch_output.status.success() {
+                return Err("git branch --show-current failed while planning".into());
+            }
+            let branch = String::from_utf8(branch_output.stdout)?.trim().to_owned();
+            let store = codex_orchestrator::scheduler::EvidenceStore::open(&repository.root)?;
+            let planning_branch = (project.config.workspace.strategy == "existing-checkout"
+                && !branch.is_empty())
+            .then_some(branch.as_str());
+            let plan = codex_orchestrator::scheduler::plan(
+                &project,
+                &repository.root,
+                planning_branch,
+                &store,
+            )?;
+            print_plan(&plan);
         }
         _ => return Err("expected project show or tasks list|show".into()),
     }
