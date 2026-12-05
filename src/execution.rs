@@ -110,6 +110,55 @@ fn usage_snapshot(value: Option<&crate::codex::UsageBreakdown>) -> UsageSnapshot
     })
 }
 
+fn safe_rate_limit_observation(value: &Value) -> Value {
+    fn filter(value: &Value, depth: usize) -> Value {
+        if depth > 5 {
+            return Value::Null;
+        }
+        match value {
+            Value::Object(object) => {
+                let allowed = [
+                    "ratelimits",
+                    "limit",
+                    "remaining",
+                    "usedpercent",
+                    "resetsat",
+                    "resetat",
+                    "resetafterseconds",
+                    "window",
+                    "name",
+                    "primary",
+                    "secondary",
+                ];
+                Value::Object(
+                    object
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            let normalized = key
+                                .chars()
+                                .filter(|character| character.is_ascii_alphanumeric())
+                                .flat_map(char::to_lowercase)
+                                .collect::<String>();
+                            allowed
+                                .contains(&normalized.as_str())
+                                .then(|| (key.clone(), filter(value, depth + 1)))
+                        })
+                        .collect(),
+                )
+            }
+            Value::Array(values) => Value::Array(
+                values
+                    .iter()
+                    .map(|value| filter(value, depth + 1))
+                    .collect(),
+            ),
+            Value::Number(_) | Value::Bool(_) | Value::String(_) => value.clone(),
+            Value::Null => Value::Null,
+        }
+    }
+    filter(value, 0)
+}
+
 fn policy_snapshot(
     effective: &EffectiveTask,
     interactive: bool,
@@ -315,9 +364,23 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             code_head: Some(&current_head),
         })
         .map_err(|error| error.to_string())?;
+    for command in &preflight.commands {
+        let detail = serde_json::json!({"argv":command.argv,"exit_code":command.status,"duration_ms":command.duration.as_millis(),"stdout":command.stdout,"stderr":command.stderr,"error":command.error,"capture":"bounded; truncation status unavailable"}).to_string();
+        let _ = state.record_event(
+            &execution_id,
+            "preflight_command",
+            if command.status == Some(0) && command.error.is_none() {
+                "passed"
+            } else {
+                "failed"
+            },
+            Some(&detail),
+        );
+    }
     state
         .transition_execution(&execution_id, ExecutionStatus::Running)
         .map_err(|error| error.to_string())?;
+    let _ = state.record_event(&execution_id, "execution", "started", None);
     state
         .create_attempt(&attempt_id, &execution_id, 1)
         .map_err(|error| error.to_string())?;
@@ -557,6 +620,14 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                     .record_turn_usage(&turn_record_id, &last_usage, &cumulative_usage)
                     .map_err(|error| error.to_string())?;
             }
+            Ok(Ok(Some(RuntimeEvent::Metadata { method, raw, .. })))
+                if method == "account/rateLimits/updated" =>
+            {
+                // Rate-limit events are timestamped metadata, never token usage or spend.
+                let detail = serde_json::json!({"observation":safe_rate_limit_observation(&raw)})
+                    .to_string();
+                let _ = state.record_event(&execution_id, "rate_limit", "updated", Some(&detail));
+            }
             Ok(Ok(Some(RuntimeEvent::ServerRequest(request)))) => {
                 let decision = if interactive {
                     tokio::select! {
@@ -693,6 +764,18 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             .transition_execution(&execution_id, execution_status)
             .map_err(|error| error.to_string())?;
     }
+    let outcome_name = match &outcome {
+        AgentOutcome::CompletedUnvalidated => "completed_unvalidated",
+        AgentOutcome::Failed(_) => "failed",
+        AgentOutcome::Interrupted => "interrupted",
+        AgentOutcome::Unknown(_) => "unknown",
+        AgentOutcome::BlockedInput => "blocked_input",
+    };
+    let outcome_detail = match &outcome {
+        AgentOutcome::Failed(message) | AgentOutcome::Unknown(message) => Some(message.as_str()),
+        _ => None,
+    };
+    let _ = state.record_event(&execution_id, "runtime", outcome_name, outcome_detail);
     Ok(report(
         (execution_id, attempt_id, session_id),
         (provider_session_id, Some(turn_id.0)),
@@ -1031,5 +1114,23 @@ fn report(
         validation_commands: context.effective.validation.clone(),
         validation_timeout_seconds: context.validation_timeout_seconds,
         outcome,
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::safe_rate_limit_observation;
+    use serde_json::json;
+
+    #[test]
+    fn rate_limit_allowlist_drops_account_and_auth_fields() {
+        let safe = safe_rate_limit_observation(&json!({
+            "rateLimits": {"primary": {"remaining": 5, "usedPercent": 25, "resetsAt": 123}},
+            "accessToken": "sensitive",
+            "accountId": "private"
+        }));
+        assert_eq!(safe["rateLimits"]["primary"]["remaining"], 5);
+        assert!(safe.get("accessToken").is_none());
+        assert!(safe.get("accountId").is_none());
     }
 }

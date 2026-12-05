@@ -980,6 +980,12 @@ impl CodexAdapter {
                     raw: p.clone(),
                 })
             }
+            "account/rateLimits/updated" => Ok(RuntimeEvent::Metadata {
+                method: event.method,
+                thread_id: thread,
+                turn_id: turn,
+                raw: p.clone(),
+            }),
             // Known informational notifications from the audited 0.173.0 schema.
             "turn/diff/updated"
             | "turn/plan/updated"

@@ -438,6 +438,23 @@ async fn run_commands(
     results
 }
 
+fn log_command_phase(
+    state: &mut RepositoryState,
+    execution_id: &str,
+    phase: &str,
+    commands: &[CommandEvidence],
+) {
+    for command in commands {
+        let detail=serde_json::json!({"argv":command.argv,"exit_code":command.exit_code,"duration_ms":command.duration_ms,"stdout":command.stdout,"stderr":command.stderr,"error":command.error,"capture":"bounded; truncation status unavailable"}).to_string();
+        let outcome = if command.exit_code == Some(0) && command.error.is_none() {
+            "passed"
+        } else {
+            "failed"
+        };
+        let _ = state.record_event(execution_id, phase, outcome, Some(&detail));
+    }
+}
+
 fn ensure_passed(results: &[CommandEvidence], phase: &str) -> Result<(), String> {
     if results.is_empty() || results.iter().any(|result| result.error.is_some()) {
         Err(format!("{phase} validation failed"))
@@ -523,6 +540,12 @@ pub async fn admit_validate_commit(
     let result = async {
         candidate_results =
             run_commands(&report.validation_commands, &repository.root, deadline).await;
+        log_command_phase(
+            &mut state,
+            &report.execution_id,
+            "candidate_validation",
+            &candidate_results,
+        );
         ensure_passed(&candidate_results, "candidate")?;
         check_snapshot(&repository.root, report)?;
         verify_spec_and_policy(&project_root, report)?;
@@ -603,6 +626,12 @@ pub async fn admit_validate_commit(
         phase = "post-commit";
         committed_results =
             run_commands(&report.validation_commands, &repository.root, deadline).await;
+        log_command_phase(
+            &mut state,
+            &report.execution_id,
+            "committed_validation",
+            &committed_results,
+        );
         ensure_passed(&committed_results, "post-commit")?;
         if !changed_paths(&repository.root)?.is_empty() {
             return Err("post-commit validation changed workspace state".into());

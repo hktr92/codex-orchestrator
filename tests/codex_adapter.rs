@@ -504,9 +504,15 @@ async fn known_informational_events_do_not_poison_a_completed_turn() {
     adapter.start_thread().await.unwrap();
     adapter.start_turn("prompt", None, None).await.unwrap();
     let mut observed = 0;
+    let mut rate_metadata = false;
     loop {
         match adapter.next_event().await.unwrap().unwrap() {
+            RuntimeEvent::Metadata { method, .. } if method == "account/rateLimits/updated" => {
+                observed += 1;
+                rate_metadata = true;
+            }
             RuntimeEvent::Metadata { .. } => observed += 1,
+            RuntimeEvent::Usage { .. } => {}
             RuntimeEvent::Completed(result) => {
                 assert_eq!(result.status, TurnStatus::Completed);
                 break;
@@ -515,7 +521,8 @@ async fn known_informational_events_do_not_poison_a_completed_turn() {
             _ => {}
         }
     }
-    assert_eq!(observed, 9);
+    assert_eq!(observed, 10);
+    assert!(rate_metadata);
     adapter.start_turn("next", None, None).await.unwrap();
     adapter.shutdown().await;
 }

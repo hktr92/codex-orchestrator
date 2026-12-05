@@ -38,6 +38,12 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("reconcile") {
         return run_reconcile(&args).await;
     }
+    if args.first().map(String::as_str) == Some("report") {
+        return run_report(&args);
+    }
+    if args.first().map(String::as_str) == Some("logs") {
+        return run_logs(&args);
+    }
     if args.first().map(String::as_str) == Some("sessions") {
         return run_sessions_inspection(&args);
     }
@@ -675,6 +681,159 @@ fn run_sessions_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_flags(args, &["--root", "--task", "--format"], &[])?;
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let format = value("--format").unwrap_or_else(|| "human".into());
+    if !["human", "json", "csv"].contains(&format.as_str()) {
+        return Err("report format must be human, json or csv".into());
+    }
+    let project = codex_orchestrator::project::Project::load(&root)?;
+    let Some(state) = codex_orchestrator::state::RepositoryState::open_read_only(&project.root)?
+    else {
+        match format.as_str() {
+            "json" => println!("[]"),
+            "csv" => println!(
+                "task_id,execution_id,status,created_at,updated_at,wall_time_ms,validation_time_ms,attempt_id,runtime_session_id,provider_session_id,provider_turn_id,input_tokens,cached_input_tokens,uncached_input_tokens,cache_hit_percent,output_tokens,reasoning_tokens,total_tokens,usage_completeness,validation_status,human_acceptance,provenance"
+            ),
+            _ => println!("no runner state database; read-only report is empty"),
+        }
+        return Ok(());
+    };
+    let rows = state.execution_summaries(value("--task").as_deref())?;
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&rows)?),
+        "csv" => {
+            println!(
+                "task_id,execution_id,status,created_at,updated_at,wall_time_ms,validation_time_ms,attempt_id,runtime_session_id,provider_session_id,provider_turn_id,input_tokens,cached_input_tokens,uncached_input_tokens,cache_hit_percent,output_tokens,reasoning_tokens,total_tokens,usage_completeness,validation_status,human_acceptance,provenance"
+            );
+            for row in rows {
+                let value = serde_json::to_value(row)?;
+                let fields = [
+                    "task_id",
+                    "execution_id",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                    "wall_time_ms",
+                    "validation_time_ms",
+                    "attempt_id",
+                    "runtime_session_id",
+                    "provider_session_id",
+                    "provider_turn_id",
+                    "input_tokens",
+                    "cached_input_tokens",
+                    "uncached_input_tokens",
+                    "cache_hit_percent",
+                    "output_tokens",
+                    "reasoning_tokens",
+                    "total_tokens",
+                    "usage_completeness",
+                    "validation_status",
+                    "human_acceptance",
+                    "provenance",
+                ];
+                println!(
+                    "{}",
+                    fields
+                        .iter()
+                        .map(|key| csv_cell(value.get(*key).unwrap_or(&serde_json::Value::Null)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+        }
+        _ => {
+            for row in rows {
+                println!(
+                    "task={} execution={} status={} wall_ms={} validation_ms={:?} tokens(in/cached/uncached/out/reasoning/total)={:?}/{:?}/{:?}/{:?}/{:?}/{:?} cache_hit={:?}% usage={} acceptance={:?} provenance={}",
+                    row.task_id,
+                    row.execution_id,
+                    row.status,
+                    row.wall_time_ms,
+                    row.validation_time_ms,
+                    row.input_tokens,
+                    row.cached_input_tokens,
+                    row.uncached_input_tokens,
+                    row.output_tokens,
+                    row.reasoning_tokens,
+                    row.total_tokens,
+                    row.cache_hit_percent,
+                    row.usage_completeness,
+                    row.human_acceptance,
+                    row.provenance
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn csv_cell(value: &serde_json::Value) -> String {
+    let raw = if value.is_null() {
+        String::new()
+    } else if let Some(s) = value.as_str() {
+        s.to_owned()
+    } else {
+        value.to_string()
+    };
+    if raw.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw
+    }
+}
+
+fn run_logs(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_flags(args, &["--root", "--execution", "--task", "--limit"], &[])?;
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let execution = value("--execution");
+    let task = value("--task");
+    if execution.is_none() && task.is_none() {
+        return Err("logs requires --execution ID or --task ID".into());
+    }
+    let limit = value("--limit")
+        .map(|v| v.parse::<i64>())
+        .transpose()?
+        .unwrap_or(100);
+    let Some(state) = codex_orchestrator::state::RepositoryState::open_read_only(root)? else {
+        println!("no runner state database; no logs");
+        return Ok(());
+    };
+    for event in state.recent_events(execution.as_deref(), task.as_deref(), limit)? {
+        println!(
+            "{} {} {} execution={} task={} attempt={:?} session={:?} provider_session={:?} turn={:?} detail={}",
+            event.created_at,
+            event.phase,
+            event.outcome,
+            event.execution_id,
+            event.task_id,
+            event.attempt_id,
+            event.runtime_session_id,
+            event.provider_session_id,
+            event.provider_turn_id,
+            event.detail.as_deref().unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
 fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use codex_orchestrator::project::Project;
     let command = args.first().map(String::as_str).unwrap_or("help");
@@ -777,4 +936,14 @@ fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("expected project show or tasks list|show".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::csv_cell;
+    #[test]
+    fn csv_escapes_quotes_commas_and_line_breaks_and_keeps_null_empty() {
+        assert_eq!(csv_cell(&serde_json::json!("a,\"b\n")), "\"a,\"\"b\n\"");
+        assert_eq!(csv_cell(&serde_json::Value::Null), "");
+    }
 }

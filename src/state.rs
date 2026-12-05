@@ -9,7 +9,51 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 5;
+
+pub const MAX_LOG_EVENTS: i64 = 1000;
+pub const MAX_LOG_DETAIL_BYTES: usize = 2048;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ExecutionSummary {
+    pub task_id: String,
+    pub execution_id: String,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub wall_time_ms: i64,
+    pub validation_time_ms: Option<i64>,
+    pub attempt_id: Option<String>,
+    pub runtime_session_id: Option<String>,
+    pub provider_session_id: Option<String>,
+    pub provider_turn_id: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub cached_input_tokens: Option<i64>,
+    pub uncached_input_tokens: Option<i64>,
+    pub cache_hit_percent: Option<f64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub usage_completeness: String,
+    pub validation_status: Option<String>,
+    pub human_acceptance: Option<String>,
+    pub provenance: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ExecutionLogEvent {
+    pub id: i64,
+    pub execution_id: String,
+    pub task_id: String,
+    pub attempt_id: Option<String>,
+    pub runtime_session_id: Option<String>,
+    pub provider_session_id: Option<String>,
+    pub provider_turn_id: Option<String>,
+    pub created_at: i64,
+    pub phase: String,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
 
 #[derive(Debug)]
 pub enum StateError {
@@ -456,9 +500,151 @@ impl RepositoryState {
         last: &UsageSnapshot,
         cumulative: &UsageSnapshot,
     ) -> Result<(), StateError> {
-        self.connection.execute("UPDATE provider_turns SET last_input_tokens=?2,last_cached_input_tokens=?3,last_output_tokens=?4,last_reasoning_tokens=?5,last_total_tokens=?6,cumulative_input_tokens=?7,cumulative_cached_input_tokens=?8,cumulative_output_tokens=?9,cumulative_reasoning_tokens=?10,cumulative_total_tokens=?11,updated_at=?12 WHERE id=?1", params![id,last.input_tokens,last.cached_input_tokens,last.output_tokens,last.reasoning_tokens,last.total_tokens,cumulative.input_tokens,cumulative.cached_input_tokens,cumulative.output_tokens,cumulative.reasoning_tokens,cumulative.total_tokens,now_ms()?])?;
+        self.connection.execute("UPDATE provider_turns SET last_input_tokens=?2,last_cached_input_tokens=?3,last_output_tokens=?4,last_reasoning_tokens=?5,last_total_tokens=?6,cumulative_input_tokens=COALESCE(MAX(cumulative_input_tokens,?7),cumulative_input_tokens,?7),cumulative_cached_input_tokens=COALESCE(MAX(cumulative_cached_input_tokens,?8),cumulative_cached_input_tokens,?8),cumulative_output_tokens=COALESCE(MAX(cumulative_output_tokens,?9),cumulative_output_tokens,?9),cumulative_reasoning_tokens=COALESCE(MAX(cumulative_reasoning_tokens,?10),cumulative_reasoning_tokens,?10),cumulative_total_tokens=COALESCE(MAX(cumulative_total_tokens,?11),cumulative_total_tokens,?11),updated_at=?12 WHERE id=?1", params![id,last.input_tokens,last.cached_input_tokens,last.output_tokens,last.reasoning_tokens,last.total_tokens,cumulative.input_tokens,cumulative.cached_input_tokens,cumulative.output_tokens,cumulative.reasoning_tokens,cumulative.total_tokens,now_ms()?])?;
         ensure_updated("provider turn", self.connection.changes())?;
         Ok(())
+    }
+
+    /// Append sanitized progress metadata. A log failure is intentionally independent of state transitions.
+    pub fn record_event(
+        &mut self,
+        execution_id: &str,
+        phase: &str,
+        outcome: &str,
+        detail: Option<&str>,
+    ) -> Result<(), StateError> {
+        let detail = detail.map(redact_and_bound);
+        let inserted=self.connection.execute(
+            "INSERT INTO execution_events(execution_id,phase,outcome,detail,created_at,attempt_id,runtime_session_id,provider_session_id,provider_turn_id) SELECT ?1,?2,?3,?4,?5,(SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY a.ordinal DESC LIMIT 1),(SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id WHERE rs.execution_id=e.id ORDER BY pt.ordinal DESC LIMIT 1) FROM executions e WHERE e.id=?1",
+            params![execution_id, phase, outcome, detail, now_ms()?],
+        )?;
+        ensure_updated("execution event", inserted as u64)?;
+        self.connection.execute(
+            "DELETE FROM execution_events WHERE execution_id=?1 AND id NOT IN (SELECT id FROM execution_events WHERE execution_id=?1 ORDER BY id DESC LIMIT ?2)",
+            params![execution_id, MAX_LOG_EVENTS],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_events(
+        &self,
+        execution_id: Option<&str>,
+        task_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ExecutionLogEvent>, StateError> {
+        let mut statement = self.connection.prepare("SELECT ev.id,ev.execution_id,tr.task_id,ev.attempt_id,ev.runtime_session_id,ev.provider_session_id,ev.provider_turn_id,ev.created_at,ev.phase,ev.outcome,ev.detail FROM execution_events ev JOIN executions e ON e.id=ev.execution_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR ev.execution_id=?1) AND (?2 IS NULL OR tr.task_id=?2) ORDER BY ev.id DESC LIMIT ?3")?;
+        let rows = statement.query_map(
+            params![execution_id, task_id, limit.clamp(1, MAX_LOG_EVENTS)],
+            |row| {
+                Ok(ExecutionLogEvent {
+                    id: row.get(0)?,
+                    execution_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    attempt_id: row.get(3)?,
+                    runtime_session_id: row.get(4)?,
+                    provider_session_id: row.get(5)?,
+                    provider_turn_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    phase: row.get(8)?,
+                    outcome: row.get(9)?,
+                    detail: row.get(10)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StateError::Sql)
+    }
+
+    pub fn execution_summaries(
+        &self,
+        task_id: Option<&str>,
+    ) -> Result<Vec<ExecutionSummary>, StateError> {
+        let mut statement = self.connection.prepare("SELECT tr.task_id,e.id,e.status,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id WHERE rs.execution_id=e.id ORDER BY pt.ordinal DESC LIMIT 1), (SELECT SUM((SELECT pt.cumulative_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_cached_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_output_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_reasoning_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_total_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT CASE WHEN exit_code=0 THEN 'passed' ELSE 'failed' END FROM validation_evidence ve WHERE ve.execution_id=e.id ORDER BY ve.created_at DESC LIMIT 1),NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at").map_err(StateError::Sql)?;
+        let rows = statement.query_map([task_id], |r| {
+            Ok(ExecutionSummary {
+                task_id: r.get(0)?,
+                execution_id: r.get(1)?,
+                status: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+                wall_time_ms: r.get(5)?,
+                validation_time_ms: r.get(6)?,
+                attempt_id: r.get(7)?,
+                runtime_session_id: r.get(8)?,
+                provider_session_id: r.get(9)?,
+                provider_turn_id: r.get(10)?,
+                input_tokens: r.get(11)?,
+                cached_input_tokens: r.get(12)?,
+                uncached_input_tokens: None,
+                cache_hit_percent: None,
+                output_tokens: r.get(13)?,
+                reasoning_tokens: r.get(14)?,
+                total_tokens: r.get(15)?,
+                usage_completeness: "partial".into(),
+                validation_status: r.get(16)?,
+                human_acceptance: r.get(17)?,
+                provenance: r.get(18)?,
+            })
+        })?;
+        let mut rows = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::Sql)?;
+        for row in &mut rows {
+            row.uncached_input_tokens = row
+                .input_tokens
+                .zip(row.cached_input_tokens)
+                .map(|(input, cached)| input.saturating_sub(cached).max(0));
+            row.cache_hit_percent = row
+                .input_tokens
+                .zip(row.cached_input_tokens)
+                .filter(|(input, _)| *input > 0)
+                .map(|(input, cached)| (cached as f64 * 100.0) / input as f64);
+            row.usage_completeness = if [
+                row.input_tokens,
+                row.cached_input_tokens,
+                row.output_tokens,
+                row.reasoning_tokens,
+                row.total_tokens,
+            ]
+            .iter()
+            .all(Option::is_some)
+            {
+                "complete"
+            } else {
+                "partial"
+            }
+            .into();
+            row.validation_time_ms = self.validation_duration_ms(&row.execution_id)?;
+        }
+        Ok(rows)
+    }
+
+    fn validation_duration_ms(&self, execution_id: &str) -> Result<Option<i64>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT evidence FROM validation_evidence WHERE execution_id=?1")?;
+        let evidence = statement.query_map([execution_id], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut total = 0_i64;
+        let mut found = false;
+        for blob in evidence {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&blob?) else {
+                continue;
+            };
+            for phase in ["candidate_commands", "committed_commands"] {
+                if let Some(commands) = value.get(phase).and_then(serde_json::Value::as_array) {
+                    for command in commands {
+                        if let Some(ms) = command
+                            .get("duration_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|ms| i64::try_from(ms).ok())
+                        {
+                            total = total.saturating_add(ms);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found.then_some(total))
     }
 
     pub fn transition_provider_turn(
@@ -578,6 +764,7 @@ impl RepositoryState {
             "provider_turns",
             "validation_evidence",
             "validation_failures",
+            "execution_events",
         ];
         if !TABLES.contains(&table) {
             return Err(StateError::Git("unsupported state table".into()));
@@ -925,6 +1112,20 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         )?;
         tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
+        version = 3;
+    }
+    if version < 4 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("CREATE TABLE execution_events(id INTEGER PRIMARY KEY AUTOINCREMENT,execution_id TEXT NOT NULL REFERENCES executions(id),phase TEXT NOT NULL,outcome TEXT NOT NULL,detail TEXT,created_at INTEGER NOT NULL); CREATE INDEX execution_events_execution ON execution_events(execution_id,id);")?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+        version = 4;
+    }
+    if version < 5 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("ALTER TABLE execution_events ADD COLUMN attempt_id TEXT; ALTER TABLE execution_events ADD COLUMN runtime_session_id TEXT; ALTER TABLE execution_events ADD COLUMN provider_session_id TEXT; ALTER TABLE execution_events ADD COLUMN provider_turn_id TEXT;")?;
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -967,6 +1168,43 @@ fn now_ms() -> Result<i64, StateError> {
         .map_err(|e| StateError::Git(e.to_string()))?
         .as_millis();
     i64::try_from(millis).map_err(|e| StateError::Git(e.to_string()))
+}
+
+fn redact_and_bound(input: &str) -> String {
+    let mut output = String::new();
+    for (index, line) in input.lines().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        let lower = line.to_ascii_lowercase();
+        if [
+            "authorization",
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "password",
+            "secret",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
+            output.push_str("[REDACTED]");
+        } else {
+            output.push_str(line);
+        }
+        if output.len() >= MAX_LOG_DETAIL_BYTES {
+            let marker = "...[truncated]";
+            let mut end = MAX_LOG_DETAIL_BYTES - marker.len();
+            while !output.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.truncate(end);
+            output.push_str(marker);
+            break;
+        }
+    }
+    output
 }
 
 pub struct RepositoryLock {
@@ -1111,6 +1349,74 @@ mod tests {
     }
 
     #[test]
+    fn read_only_open_does_not_create_state_for_empty_repository() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "orchestrator-readonly-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(RepositoryState::open_read_only(&root).unwrap().is_none());
+        assert!(!root.join(".git/orchestrator-task-state").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_event_history_redacts_secrets_and_summaries_keep_missing_usage_null() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        let truncated = redact_and_bound(&"é".repeat(MAX_LOG_DETAIL_BYTES));
+        assert!(truncated.ends_with("...[truncated]"));
+        assert!(truncated.len() <= MAX_LOG_DETAIL_BYTES);
+        for index in 0..(MAX_LOG_EVENTS + 2) {
+            fixture
+                .state
+                .record_event(
+                    "execution-1",
+                    "runtime",
+                    "progress",
+                    Some("Authorization: Bearer abc"),
+                )
+                .unwrap();
+            if index == 0 {
+                fixture
+                    .state
+                    .record_event("execution-1", "runtime", "ok", Some("safe detail"))
+                    .unwrap();
+            }
+        }
+        let logs = fixture
+            .state
+            .recent_events(Some("execution-1"), None, MAX_LOG_EVENTS)
+            .unwrap();
+        assert_eq!(logs.len() as i64, MAX_LOG_EVENTS);
+        assert!(
+            logs.iter()
+                .all(|event| event.detail.as_deref() != Some("Authorization: Bearer abc"))
+        );
+        assert!(
+            logs.iter()
+                .any(|event| event.detail.as_deref() == Some("[REDACTED]"))
+        );
+        let rows = fixture.state.execution_summaries(Some("B1-0002")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input_tokens, None);
+        assert_eq!(rows[0].total_tokens, None);
+        assert_eq!(rows[0].human_acceptance, None);
+    }
+
+    #[test]
     fn linked_records_survive_reopen_and_usage_is_nullable_and_separate() {
         let mut fixture = Fixture::new();
         fixture.record_chain();
@@ -1126,6 +1432,21 @@ mod tests {
                 &UsageSnapshot {
                     input_tokens: Some(21),
                     total_tokens: Some(23),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fixture
+            .state
+            .record_turn_usage(
+                "turn-1",
+                &UsageSnapshot {
+                    input_tokens: Some(9),
+                    ..Default::default()
+                },
+                &UsageSnapshot {
+                    input_tokens: Some(19),
+                    total_tokens: Some(20),
                     ..Default::default()
                 },
             )
@@ -1161,7 +1482,7 @@ mod tests {
         assert_eq!(reopened.count("provider_turns").unwrap(), 1);
         let conn = Connection::open(db_path).unwrap();
         let usage: (Option<i64>, Option<i64>, Option<i64>) = conn.query_row("SELECT last_input_tokens,cumulative_input_tokens,last_output_tokens FROM provider_turns WHERE id='turn-1'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-        assert_eq!(usage, (Some(11), Some(21), None));
+        assert_eq!(usage, (Some(9), Some(21), None));
     }
 
     #[test]

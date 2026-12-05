@@ -335,6 +335,9 @@ fn main() {
                         emit(
                             json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":{"approvalPolicy":message["params"]["approvalPolicy"],"cwd":message["params"]["cwd"],"sandboxPolicy":message["params"]["sandboxPolicy"]}}}),
                         );
+                        emit(
+                            json!({"method":"account/rateLimits/updated","params":{"limit":{"remaining":5}}}),
+                        );
                         for method in [
                             "turn/diff/updated",
                             "turn/plan/updated",
