@@ -1,6 +1,6 @@
 # B1 — Single-task execution
 
-Status: initial implementation gate PASS as reported by the worker; review fixes published in PR #4, cumulative local validation pending. The Python bootstrap remains the operational runner through B2. Rust B1 executes one explicitly selected task; no production cutover.
+Status: owner-reported cumulative validation PASS at eab9f22; re-review accepted scoped offline/unattended B1 and PR #4 merged preserving ancestry at 59df8fc. Interactive terminal buffering and batch-worktree end-to-end coverage remain B2 requirements. The Python bootstrap remains the operational runner through B2. Rust B1 executes one explicitly selected task; no production cutover.
 
 Authorities: AGENTS.md, ../decisions/README.md (D1–D12), ../decisions/B0-owner-review.md (R1–R7), ../architecture/baseline.md, ../product/roadmap.md, ../research/bootstrap-runner.md, ../research/B0-owner-smoke.md.
 
@@ -65,4 +65,4 @@ Canonical policy JSON uses `serde_json` serialization of a fixed object with sor
 - State schema v2 adds a separate validation_failures table. Do not promote old unbound agent_succeeded records to validated; explicit reconciliation is required. Legacy Python database and lock convention remain unchanged.
 - Policy digest includes orchestrator.toml and regular repository-local files directly referenced in validation argv (e.g. scripts/validate.sh). Project and selected workspace must agree. Changing those files during an execution invalidates admission; separate approved revision/reconciliation is needed. This is not a dependency scanner or hermetic sandbox: shell expressions, PATH executables, transitive scripts, toolchain/dependency behavior and ignored files remain trusted inputs.
 - Shared bounded command runner is used for preflight and validation. Command, RPC, idle-turn, absolute-turn and shutdown timeouts are distinct. Interactive probes and execution share one bounded handler; unknown/missing command details, unsupported file-change approvals, and unavailable terminals are cancelled. Provider terminal status is separate from task outcome.
-- Cumulative fmt/Clippy/tests and local validation of these review commits remain required before merging. Existing Python validation evidence must not be manufactured or rewritten.
+- Owner reports cumulative fmt/Clippy/tests and bootstrap exact-head validation passed; reviewer did not independently run Cargo. Existing Python validation evidence must not be manufactured or rewritten.
