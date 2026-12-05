@@ -1,0 +1,27 @@
+schema_version = 1
+tasks_dir = "tasks"
+base_branch = "main"
+remote = "origin"
+
+[workspace]
+strategy = "batch-worktree"
+
+[defaults]
+model = "gpt-6-luna"
+effort = "medium"
+
+[policy]
+network = false
+approval_mode = "never"
+
+[commands]
+preflight = []
+validation = []
+
+[runtime]
+startup_timeout_seconds = 10
+request_timeout_seconds = 30
+shutdown_timeout_seconds = 3
+command_timeout_seconds = 900
+turn_idle_timeout_seconds = 600
+turn_timeout_seconds = 7200

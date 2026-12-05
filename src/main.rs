@@ -1,16 +1,9 @@
 use codex_orchestrator::{
-    codex::{
-        ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy, ThreadId,
-        UserInputAnswer, UserInputResponse,
-    },
+    codex::{ApprovalMode, CodexAdapter, RequestDecision, RuntimeEvent, RuntimePolicy, ThreadId},
     controls,
+    interaction::interactive_decision,
 };
-use std::{
-    future::Future,
-    io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug)]
 struct ExitSignal(i32, String);
@@ -33,9 +26,18 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().map(String::as_str) == Some("run") {
+        return run_task(&args).await;
+    }
+    if args.first().map(String::as_str) == Some("validate") {
+        return run_validation(&args).await;
+    }
+    if matches!(args.first().map(String::as_str), Some("project" | "tasks")) {
+        return run_inspection(&args);
+    }
     if args.first().map(String::as_str) != Some("agent") {
         println!(
-            "codex-orchestrator {}\nUsage: agent doctor|models|probe [options]",
+            "codex-orchestrator {}\nUsage: run --task ID | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
             codex_orchestrator::VERSION
         );
         return Ok(());
@@ -314,193 +316,186 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn interactive_decision(request: &codex_orchestrator::ServerRequest) -> RequestDecision {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        eprintln!("interactive request cancelled: a terminal is unavailable");
-        return RequestDecision::Cancel;
-    }
-    match request.method.as_str() {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            eprintln!(
-                "approval request: method={} item_id={}",
-                request.method,
-                request
-                    .params
-                    .get("itemId")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown")
-            );
-            if let Some(command) = request
-                .params
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-            {
-                eprintln!("command: {command}");
-            }
-            if let Some(cwd) = request
-                .params
-                .get("cwd")
-                .and_then(serde_json::Value::as_str)
-            {
-                eprintln!("working directory: {cwd}");
-            }
-            match prompt_line("Accept this request? [y]es/[n]o/[c]ancel: ")
-                .await
-                .as_deref()
-            {
-                Some("y" | "yes") => RequestDecision::Accept,
-                Some("n" | "no") => RequestDecision::Decline,
-                _ => RequestDecision::Cancel,
-            }
-        }
-        "item/tool/requestUserInput" => {
-            let Some(questions) = request
-                .params
-                .get("questions")
-                .and_then(serde_json::Value::as_array)
-            else {
-                return RequestDecision::Cancel;
-            };
-            let mut answers = std::collections::BTreeMap::new();
-            for question in questions {
-                let Some(id) = question.get("id").and_then(serde_json::Value::as_str) else {
-                    return RequestDecision::Cancel;
-                };
-                eprintln!(
-                    "{}: {}",
-                    question
-                        .get("header")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(id),
-                    question
-                        .get("question")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                );
-                if let Some(options) = question
-                    .get("options")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    for option in options {
-                        if let Some(label) = option.get("label").and_then(serde_json::Value::as_str)
-                        {
-                            eprintln!("  {label}");
-                        }
-                    }
-                }
-                let Some(answer) = prompt_line("Answer (empty cancels): ")
-                    .await
-                    .filter(|answer| !answer.trim().is_empty())
-                else {
-                    return RequestDecision::Cancel;
-                };
-                answers.insert(
-                    id.to_owned(),
-                    UserInputAnswer {
-                        answers: vec![answer],
-                    },
-                );
-            }
-            RequestDecision::UserInput(UserInputResponse { answers })
-        }
-        _ => {
-            eprintln!("unsupported server request cancelled: {}", request.method);
-            RequestDecision::Cancel
-        }
-    }
-}
-
-async fn prompt_line(prompt: &'static str) -> Option<String> {
-    wait_for_input(Duration::from_secs(60), async move {
-        tokio::task::spawn_blocking(move || prompt_line_bounded(prompt))
-            .await
-            .ok()?
-    })
-    .await
-}
-
-async fn wait_for_input<F>(wait: Duration, input: F) -> Option<String>
-where
-    F: Future<Output = Option<String>>,
-{
-    tokio::time::timeout(wait, input).await.ok().flatten()
-}
-
-#[cfg(unix)]
-fn prompt_line_bounded(prompt: &str) -> Option<String> {
-    use std::{
-        os::fd::AsRawFd,
-        os::raw::{c_int, c_short},
-        time::Instant,
+async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
     };
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: c_short,
-        revents: c_short,
+    let project_root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let task_id = value("--task").ok_or("run requires --task ID")?;
+    let codex_executable = value("--codex")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "codex".into());
+    let report = codex_orchestrator::execution::run(codex_orchestrator::execution::RunOptions {
+        project_root,
+        task_id,
+        codex_executable,
+        interactive: args.iter().any(|arg| arg == "--interactive"),
+    })
+    .await?;
+    println!("task_id: {}", report.task_id);
+    println!("execution_id: {}", report.execution_id);
+    println!("workspace_id: {}", report.workspace_id);
+    println!("workspace_path: {}", report.workspace_path.display());
+    println!("branch: {}", report.branch);
+    println!("initial_head: {}", report.initial_head);
+    println!("spec_sha256: {}", report.spec_sha256);
+    println!(
+        "validation_policy_sha256: {}",
+        report.validation_policy_sha256
+    );
+    println!("attempt_id: {}", report.attempt_id);
+    println!("session_id: {}", report.session_id);
+    println!(
+        "provider_session_id: {}",
+        report.provider_session_id.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "provider_turn_id: {}",
+        report.provider_turn_id.as_deref().unwrap_or("unknown")
+    );
+    match report.outcome {
+        codex_orchestrator::execution::AgentOutcome::CompletedUnvalidated => {
+            println!("outcome: agent-completed/unvalidated");
+        }
+        codex_orchestrator::execution::AgentOutcome::Failed(message) => {
+            return Err(Box::new(ExitSignal(2, format!("agent failed: {message}"))));
+        }
+        codex_orchestrator::execution::AgentOutcome::Interrupted => {
+            return Err(Box::new(ExitSignal(3, "agent turn interrupted".into())));
+        }
+        codex_orchestrator::execution::AgentOutcome::Unknown(message) => {
+            return Err(Box::new(ExitSignal(
+                4,
+                format!("agent outcome unknown: {message}"),
+            )));
+        }
+        codex_orchestrator::execution::AgentOutcome::BlockedInput => {
+            return Err(Box::new(ExitSignal(
+                5,
+                "agent blocked on required input".into(),
+            )));
+        }
     }
-    unsafe extern "C" {
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
-    }
-    const POLLIN: c_short = 1;
-
-    eprint!("{prompt}");
-    let _ = io::stderr().flush();
-    let stdin = io::stdin();
-    let fd = stdin.as_raw_fd();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut line = Vec::new();
-    loop {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let millis = remaining.as_millis().clamp(1, 1000) as c_int;
-        let mut descriptor = PollFd {
-            fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        // poll only waits for input readiness; reading happens only after the descriptor is ready.
-        let ready = unsafe { poll(&mut descriptor, 1, millis) };
-        if ready < 0 {
-            return None;
-        }
-        if ready == 0 {
-            continue;
-        }
-        let mut byte = [0u8; 1];
-        if io::stdin().read_exact(&mut byte).is_err() {
-            return None;
-        }
-        if byte[0] == b'\n' {
-            break;
-        }
-        if byte[0] != b'\r' {
-            line.push(byte[0]);
-        }
-        if line.len() > 64 * 1024 {
-            return None;
-        }
-    }
-    String::from_utf8(line)
-        .ok()
-        .map(|line| line.trim().to_owned())
+    Ok(())
 }
 
-#[cfg(not(unix))]
-fn prompt_line_bounded(_prompt: &str) -> Option<String> {
-    None
+async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if !args.iter().any(|arg| arg == "--admit") {
+        return Err("validate requires explicit --admit after reviewing the candidate diff".into());
+    }
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let project_root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let execution_id = value("--execution").ok_or("validate requires --execution ID")?;
+    let request = codex_orchestrator::validation::request_from_state(&project_root, &execution_id)?;
+    let reviewed_paths = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--scope")
+        .map(|pair| pair[1].clone())
+        .collect();
+    match codex_orchestrator::validation::admit_validate_commit(
+        project_root,
+        &request,
+        codex_orchestrator::validation::Admission {
+            admitted: true,
+            reviewed_paths,
+        },
+    )
+    .await?
+    {
+        codex_orchestrator::validation::ValidationOutcome::Validated {
+            evidence_id,
+            commit_head,
+        } => {
+            println!("outcome: validated");
+            println!("evidence_id: {evidence_id}");
+            println!("commit_head: {commit_head}");
+        }
+    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::wait_for_input;
-    use std::{future, time::Duration};
-
-    #[tokio::test]
-    async fn timed_out_interactive_input_resolves_to_cancel() {
-        let answer = wait_for_input(Duration::from_millis(5), future::pending()).await;
-        assert_eq!(answer, None);
+fn run_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use codex_orchestrator::project::Project;
+    let command = args.first().map(String::as_str).unwrap_or("help");
+    let action = args.get(1).map(String::as_str).unwrap_or("help");
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    if action == "help" || action == "--help" {
+        println!(
+            "project show [--root DIR] | tasks list [--root DIR] | tasks show ID [--root DIR] [--model MODEL] [--effort EFFORT]"
+        );
+        return Ok(());
     }
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let project = Project::load(root)?;
+    match (command, action) {
+        ("project", "show") => println!(
+            "schema_version={} root={} tasks_dir={} base_branch={} remote={} workspace={} network={} approval_mode={} default_model={} default_effort={} tasks={}",
+            project.config.schema_version,
+            project.root.display(),
+            project.config.tasks_dir,
+            project.config.base_branch,
+            project.config.remote,
+            project.config.workspace.strategy,
+            project.config.policy.network,
+            project.config.policy.approval_mode,
+            project.config.defaults.model,
+            project.config.defaults.effort,
+            project.tasks.len()
+        ),
+        ("tasks", "list") => {
+            for task in &project.tasks {
+                println!(
+                    "{} {} sha256:{}",
+                    task.metadata.id,
+                    task.path.file_name().unwrap_or_default().to_string_lossy(),
+                    task.sha256
+                );
+            }
+        }
+        ("tasks", "show") => {
+            let id = args.get(2).ok_or("tasks show requires task ID")?;
+            let task = project
+                .tasks
+                .iter()
+                .find(|t| t.metadata.id == *id)
+                .ok_or("unknown task ID")?;
+            let effective = project.effective(
+                task,
+                value("--model").as_deref(),
+                value("--effort").as_deref(),
+            )?;
+            println!(
+                "id={} sha256={} model={} effort={} network={} approval_mode={}",
+                id,
+                task.sha256,
+                effective.model,
+                effective.effort,
+                effective.network,
+                effective.approval_mode
+            );
+            println!("preflight={:?}", effective.preflight);
+            println!("validation={:?}", effective.validation);
+        }
+        _ => return Err("expected project show or tasks list|show".into()),
+    }
+    Ok(())
 }

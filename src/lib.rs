@@ -22,6 +22,13 @@ use tokio::{
 
 pub mod codex;
 pub mod controls;
+pub mod execution;
+pub mod interaction;
+pub mod preflight;
+pub mod project;
+pub mod state;
+pub mod validation;
+pub mod workspace;
 
 /// Current crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

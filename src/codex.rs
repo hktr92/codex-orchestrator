@@ -294,6 +294,10 @@ impl CodexAdapter {
         self.input_blocked
     }
 
+    pub(crate) fn outcome_uncertain(&self) -> bool {
+        self.uncertain
+    }
+
     pub async fn start_thread(&mut self) -> Result<ThreadId, AdapterError> {
         if self.thread.is_some() || self.uncertain {
             return Err(AdapterError::Malformed(

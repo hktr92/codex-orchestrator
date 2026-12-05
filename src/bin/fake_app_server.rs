@@ -89,7 +89,7 @@ fn main() {
             let id = message["id"].clone();
             match method {
                 "model/list" => emit(
-                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[]}]}}),
+                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}]}}),
                 ),
                 "account/read" | "account/rateLimits/read" => {
                     emit(json!({"id":id,"error":{"code":-32601,"message":"unavailable"}}))
@@ -112,6 +112,12 @@ fn main() {
                             );
                         }
                         continue;
+                    }
+                    if mode == "cli-completed-change" {
+                        let cwd = std::path::Path::new(message["params"]["cwd"].as_str().unwrap());
+                        std::fs::create_dir_all(cwd.join("src")).unwrap();
+                        std::fs::write(cwd.join("src/generated.rs"), "pub fn fixture() {}\n")
+                            .unwrap();
                     }
                     let mut params = json!({"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}});
                     if mode == "cli-interrupted" {
