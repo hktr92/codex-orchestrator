@@ -157,9 +157,19 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     }
 
     let repository = GitRepository::discover(&project.root)?;
+    let _lock = RepositoryState::lock_repository(&project.root)
+        .map_err(|error| error.to_string())?;
     let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
-    let _lock = lock_state.try_lock().map_err(|error| error.to_string())?;
     let workspace = repository.resolve_workspace(&project, task)?;
+    if lock_state
+        .has_unresolved_task_execution(&task.metadata.id)
+        .map_err(|error| error.to_string())?
+        || lock_state
+            .has_unresolved_workspace_execution(&workspace.id)
+            .map_err(|error| error.to_string())?
+    {
+        return Err("task or workspace has an unresolved execution; refusing an automatic replay".into());
+    }
     workspace.verify_task_spec(&project, task)?;
     let preflight = run_preflight(
         &workspace,
@@ -167,7 +177,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         &task.path,
         &task.bytes,
         &effective.preflight,
-        Duration::from_secs(project.config.runtime.request_timeout_seconds),
+        Duration::from_secs(project.config.runtime.command_timeout_seconds),
     )
     .await;
     if !preflight.passed {
@@ -191,6 +201,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         Duration::from_secs(project.config.runtime.startup_timeout_seconds);
     probe_config.request_timeout =
         Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    probe_config.shutdown_timeout =
+        Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
     let (_compatibility, capabilities) = controls::check_compatibility(probe_config, version)
         .await
         .map_err(|error| format!("runtime compatibility check failed: {error}"))?;
@@ -267,14 +279,6 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             )
             .map_err(|error| error.to_string())?;
     }
-    if state
-        .has_unresolved_task_execution(&task.metadata.id)
-        .map_err(|error| error.to_string())?
-    {
-        return Err(
-            "task has a prior running or unknown execution; refusing an automatic replay".into(),
-        );
-    }
     state
         .create_execution(ExecutionRecord {
             id: &execution_id,
@@ -318,6 +322,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         Duration::from_secs(project.config.runtime.startup_timeout_seconds);
     runtime_config.request_timeout =
         Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    runtime_config.shutdown_timeout =
+        Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
     let mut adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
         Ok(adapter) => adapter,
         Err(error) => {
@@ -455,7 +461,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     let mut last_usage = UsageSnapshot::default();
     let mut cumulative_usage = UsageSnapshot::default();
     let mut unresolved_critical = false;
-    let deadline = Duration::from_secs(180);
+    let idle_timeout = Duration::from_secs(project.config.runtime.turn_idle_timeout_seconds);
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(project.config.runtime.turn_timeout_seconds);
     let interrupt_timeout = Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     let outcome = loop {
@@ -484,7 +492,10 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
                     _ => AgentOutcome::Unknown("interrupt was requested but matching interrupted terminal evidence was not observed".into()),
                 };
             }
-            event = tokio::time::timeout(deadline, adapter.next_event()) => event
+            event = tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + idle_timeout),
+                adapter.next_event(),
+            ) => event
         };
         match next {
             Err(_) => {
@@ -523,7 +534,15 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             }
             Ok(Ok(Some(RuntimeEvent::ServerRequest(request)))) => {
                 let decision = if interactive {
-                    interactive_decision(&request)
+                    tokio::select! {
+                        signal = &mut ctrl_c => {
+                            let _ = signal;
+                            break AgentOutcome::Unknown("interrupted during approval; reconciling shutdown".into());
+                        }
+                        decision = tokio::time::timeout_at(
+                            deadline, crate::interaction::interactive_decision(&request)
+                        ) => decision.unwrap_or(RequestDecision::Cancel),
+                    }
                 } else {
                     RequestDecision::Cancel
                 };
@@ -655,23 +674,3 @@ fn report(
     }
 }
 
-fn interactive_decision(request: &crate::ServerRequest) -> RequestDecision {
-    use std::io::{IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        return RequestDecision::Cancel;
-    }
-    eprint!(
-        "Codex request {}: accept, decline, or cancel? ",
-        request.method
-    );
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return RequestDecision::Cancel;
-    }
-    match line.trim() {
-        "accept" => RequestDecision::Accept,
-        "decline" => RequestDecision::Decline,
-        _ => RequestDecision::Cancel,
-    }
-}

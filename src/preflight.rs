@@ -56,27 +56,37 @@ fn terminate_group(pid: Option<u32>, child: &mut tokio::process::Child) {
     }
 }
 
-async fn drain_bounded<R: AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
+async fn drain_bounded<R: AsyncRead + Unpin>(mut reader: R) -> std::io::Result<Vec<u8>> {
     let mut captured = Vec::new();
     let mut buffer = [0_u8; 1024];
     loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
+        match reader.read(&mut buffer).await? {
+            0 => break,
+            count => {
                 let keep = MAX_OUTPUT_BYTES.saturating_sub(captured.len()).min(count);
                 captured.extend_from_slice(&buffer[..keep]);
             }
         }
     }
-    captured
+    Ok(captured)
 }
 
-async fn run_command(
+pub(crate) async fn run_command(
     argv: &[String],
     cwd: &Path,
     command_timeout: Duration,
 ) -> PreflightCommandResult {
     let started = Instant::now();
+    if argv.is_empty() {
+        return PreflightCommandResult {
+            argv: Vec::new(),
+            status: None,
+            duration: started.elapsed(),
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some("command argv must not be empty".into()),
+        };
+    }
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -125,11 +135,16 @@ async fn run_command(
     };
     let drain_result = timeout(command_timeout.saturating_sub(started.elapsed()), async {
         let (stdout, stderr) = tokio::join!(&mut out_task, &mut err_task);
-        (stdout.unwrap_or_default(), stderr.unwrap_or_default())
+        (stdout, stderr)
     })
     .await;
     let (stdout, stderr, error) = match drain_result {
-        Ok((stdout, stderr)) => (stdout, stderr, error),
+        Ok((Ok(Ok(stdout)), Ok(Ok(stderr)))) => (stdout, stderr, error),
+        Ok(_) => (
+            Vec::new(),
+            Vec::new(),
+            Some("command output capture failed".into()),
+        ),
         Err(_) => {
             terminate_group(child_id, &mut child);
             out_task.abort();

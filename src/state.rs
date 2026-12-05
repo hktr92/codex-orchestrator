@@ -9,7 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug)]
 pub enum StateError {
@@ -230,6 +230,13 @@ impl RepositoryState {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         migrate(&mut connection)?;
         Ok(Self { paths, connection })
+    }
+
+    /// Acquire repository exclusion before opening/migrating mutable state.
+    pub fn lock_repository(repository: impl AsRef<Path>) -> Result<RepositoryLock, StateError> {
+        let directory = git_common_dir(repository.as_ref())?.join("orchestrator-task-state");
+        fs::create_dir_all(&directory)?;
+        RepositoryLock::try_acquire(&directory.join("runner.lock"))
     }
 
     pub fn paths(&self) -> &RepositoryPaths {
@@ -527,6 +534,7 @@ impl RepositoryState {
             "runtime_sessions",
             "provider_turns",
             "validation_evidence",
+            "validation_failures",
         ];
         if !TABLES.contains(&table) {
             return Err(StateError::Git("unsupported state table".into()));
@@ -548,6 +556,80 @@ impl RepositoryState {
             [id],
             |row| row.get(0),
         )?)
+    }
+
+    /// A completed agent turn still owns its candidate until validation resolves it.
+    pub fn has_unresolved_workspace_execution(
+        &self,
+        workspace_id: &str,
+    ) -> Result<bool, StateError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE workspace_id=?1 AND status IN ('running','unknown','agent_succeeded','validation_failed'))",
+            [workspace_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Bind candidate contents and successful agent status in one transaction.
+    pub(crate) fn complete_candidate(
+        &mut self,
+        execution_id: &str,
+        digest: &str,
+    ) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
+        let (status, policy): (String, String) = tx.query_row(
+            "SELECT status, policy_snapshot FROM executions WHERE id=?1",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        transition(
+            "execution",
+            Some(status),
+            "agent_succeeded",
+            ExecutionStatus::parse,
+            ExecutionStatus::permits,
+        )?;
+        let mut policy: serde_json::Value = serde_json::from_str(&policy)
+            .map_err(|error| StateError::Git(error.to_string()))?;
+        policy["candidate_sha256"] = serde_json::json!(digest);
+        tx.execute(
+            "UPDATE executions SET status='agent_succeeded', policy_snapshot=?2, updated_at=?3 WHERE id=?1",
+            params![execution_id, policy.to_string(), now_ms()?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A failed admitted validation is durable but is not verified evidence.
+    pub(crate) fn record_validation_failure(
+        &mut self,
+        execution_id: &str,
+        evidence: &[u8],
+    ) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
+        let status: String = tx.query_row(
+            "SELECT status FROM executions WHERE id=?1",
+            [execution_id],
+            |row| row.get(0),
+        )?;
+        transition(
+            "execution",
+            Some(status),
+            "validation_failed",
+            ExecutionStatus::parse,
+            ExecutionStatus::permits,
+        )?;
+        let now = now_ms()?;
+        tx.execute(
+            "INSERT INTO validation_failures(execution_id,evidence,created_at) VALUES (?1,?2,?3)",
+            params![execution_id, evidence, now],
+        )?;
+        tx.execute(
+            "UPDATE executions SET status='validation_failed',updated_at=?2 WHERE id=?1",
+            params![execution_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn has_unresolved_task_execution(&self, task_id: &str) -> Result<bool, StateError> {
@@ -644,6 +726,14 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
     if version == 0 {
         let tx = connection.transaction()?;
         tx.execute_batch(SCHEMA_V1)?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
+    if version < 2 {
+        let tx = connection.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE validation_failures(execution_id TEXT PRIMARY KEY REFERENCES executions(id), evidence BLOB NOT NULL, created_at INTEGER NOT NULL);",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }

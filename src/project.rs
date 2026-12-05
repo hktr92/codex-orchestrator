@@ -49,6 +49,22 @@ pub struct RuntimeConfig {
     pub startup_timeout_seconds: u64,
     pub request_timeout_seconds: u64,
     pub shutdown_timeout_seconds: u64,
+    #[serde(default = "default_command_timeout")]
+    pub command_timeout_seconds: u64,
+    #[serde(default = "default_idle_timeout")]
+    pub turn_idle_timeout_seconds: u64,
+    #[serde(default = "default_turn_timeout")]
+    pub turn_timeout_seconds: u64,
+}
+
+fn default_command_timeout() -> u64 {
+    900
+}
+fn default_idle_timeout() -> u64 {
+    600
+}
+fn default_turn_timeout() -> u64 {
+    7200
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -156,9 +172,13 @@ impl ProjectConfig {
             || self.runtime.startup_timeout_seconds > 300
             || self.runtime.request_timeout_seconds > 3600
             || self.runtime.shutdown_timeout_seconds > 60
+            || !(1..=86400).contains(&self.runtime.command_timeout_seconds)
+            || !(1..=86400).contains(&self.runtime.turn_idle_timeout_seconds)
+            || !(1..=86400).contains(&self.runtime.turn_timeout_seconds)
+            || self.runtime.turn_idle_timeout_seconds > self.runtime.turn_timeout_seconds
         {
             return Err(invalid(
-                "runtime timeouts must be positive and within bounds (300/3600/60 seconds)",
+                "runtime timeouts must be positive and within bounds (startup 300, RPC 3600, shutdown 60, command/turn 86400 seconds; idle <= turn)",
             ));
         }
         Ok(())

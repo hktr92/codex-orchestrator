@@ -22,3 +22,6 @@ validation = []
 startup_timeout_seconds = 10
 request_timeout_seconds = 30
 shutdown_timeout_seconds = 3
+command_timeout_seconds = 900
+turn_idle_timeout_seconds = 600
+turn_timeout_seconds = 7200
