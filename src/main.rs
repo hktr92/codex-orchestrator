@@ -427,9 +427,6 @@ async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error
             println!("evidence_id: {evidence_id}");
             println!("commit_head: {commit_head}");
         }
-        codex_orchestrator::validation::ValidationOutcome::NoChanges => {
-            println!("outcome: no-changes");
-        }
     }
     Ok(())
 }

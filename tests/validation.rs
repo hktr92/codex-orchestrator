@@ -183,8 +183,7 @@ async fn explicit_scope_commit_and_exact_head_evidence_complete_the_fake_runtime
 #[tokio::test]
 async fn scope_must_match_exact_changes_and_validation_failure_never_commits() {
     let fixture = Fixture::new("[[\"/bin/false\"]]");
-    let report = fixture.run("cli-completed").await.unwrap();
-    fixture.change();
+    let report = fixture.run("cli-completed-change").await.unwrap();
     assert!(
         fixture
             .admit_async(&report, &["src/other.rs"])
@@ -207,8 +206,7 @@ async fn scope_must_match_exact_changes_and_validation_failure_never_commits() {
 async fn failed_post_commit_validation_leaves_commit_without_verified_evidence() {
     let fixture =
         Fixture::new("[[\"bash\",\"-c\",\"test \\\"$(git log -1 --format=%s)\\\" = fixture\"]]");
-    let report = fixture.run("cli-completed").await.unwrap();
-    fixture.change();
+    let report = fixture.run("cli-completed-change").await.unwrap();
     assert!(
         fixture
             .admit_async(&report, &["src/generated.rs"])
@@ -224,14 +222,13 @@ async fn failed_post_commit_validation_leaves_commit_without_verified_evidence()
 #[tokio::test]
 async fn candidate_validation_that_mutates_unreviewed_state_is_rejected() {
     let fixture = Fixture::new("[[\"bash\",\"-c\",\"printf generated > surprise.txt\"]]");
-    let report = fixture.run("cli-completed").await.unwrap();
-    fixture.change();
+    let report = fixture.run("cli-completed-change").await.unwrap();
     assert!(
         fixture
             .admit_async(&report, &["src/generated.rs"])
             .await
             .unwrap_err()
-            .contains("mutated unexpected")
+            .contains("mutated reviewed")
     );
     assert_eq!(fixture.head(), report.initial_head);
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
@@ -244,9 +241,8 @@ async fn dirty_workspace_unexpected_head_and_modified_spec_or_policy_are_refused
     assert!(dirty.run("cli-completed").await.is_err());
 
     let moved = Fixture::new("[]");
-    let report = moved.run("cli-completed").await.unwrap();
+    let report = moved.run("cli-completed-change").await.unwrap();
     moved.git(&["commit", "--allow-empty", "-m", "unexpected"]);
-    moved.change();
     assert!(
         moved
             .admit_async(&report, &["src/generated.rs"])
@@ -256,8 +252,7 @@ async fn dirty_workspace_unexpected_head_and_modified_spec_or_policy_are_refused
     );
 
     let spec = Fixture::new("[]");
-    let report = spec.run("cli-completed").await.unwrap();
-    spec.change();
+    let report = spec.run("cli-completed-change").await.unwrap();
     std::fs::write(
         spec.root.join("tasks/B1-0005.md"),
         "changed specification\n",
@@ -270,8 +265,7 @@ async fn dirty_workspace_unexpected_head_and_modified_spec_or_policy_are_refused
     );
 
     let policy = Fixture::new("[]");
-    let report = policy.run("cli-completed").await.unwrap();
-    policy.change();
+    let report = policy.run("cli-completed-change").await.unwrap();
     let config = std::fs::read_to_string(policy.root.join("orchestrator.toml")).unwrap();
     std::fs::write(
         policy.root.join("orchestrator.toml"),
@@ -291,11 +285,11 @@ async fn dirty_workspace_unexpected_head_and_modified_spec_or_policy_are_refused
 async fn no_change_is_explicit_and_unvalidated_or_unknown_outcomes_cannot_be_admitted() {
     let no_change = Fixture::new("[]");
     let report = no_change.run("cli-completed").await.unwrap();
-    assert_eq!(
-        no_change.admit_async(&report, &[]).await.unwrap(),
-        ValidationOutcome::NoChanges
-    );
-    assert_eq!(no_change.state().count("validation_evidence").unwrap(), 0);
+    let outcome = no_change.admit_async(&report, &[]).await.unwrap();
+    assert!(matches!(outcome, ValidationOutcome::Validated { commit_head, .. }
+        if commit_head == report.initial_head));
+    assert_eq!(no_change.state().count("validation_evidence").unwrap(), 1);
+    assert_eq!(no_change.head(), report.initial_head);
 
     let unknown = Fixture::new("[]");
     let report = unknown.run("cli-unknown").await.unwrap();
@@ -348,4 +342,57 @@ impl Fixture {
             .stdout
             .is_empty()
     }
+}
+
+#[tokio::test]
+async fn candidate_bytes_are_bound_to_the_execution_before_host_admission() {
+    let fixture = Fixture::new("[]");
+    let report = fixture.run("cli-completed-change").await.unwrap();
+    std::fs::write(fixture.root.join("src/generated.rs"), "different bytes\n").unwrap();
+    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
+        .contains("candidate contents changed"));
+    assert_eq!(fixture.head(), report.initial_head);
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
+}
+
+#[tokio::test]
+async fn validation_cannot_rewrite_an_already_reviewed_path() {
+    let fixture = Fixture::new("[[\"bash\",\"-c\",\"printf changed > src/generated.rs\"]]");
+    let report = fixture.run("cli-completed-change").await.unwrap();
+    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
+        .contains("mutated reviewed"));
+    assert_eq!(fixture.head(), report.initial_head);
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
+    assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
+    assert_eq!(fixture.state().execution_status(&report.execution_id).unwrap(),
+        Some(ExecutionStatus::ValidationFailed));
+    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.is_err());
+}
+
+#[tokio::test]
+async fn local_validator_script_change_invalidates_policy() {
+    let fixture = Fixture::new("[[\"bash\",\"validate.sh\"]]");
+    std::fs::write(fixture.root.join("validate.sh"), "exit 0\n").unwrap();
+    fixture.git(&["add", "validate.sh"]);
+    fixture.git(&["commit", "-m", "validator"]);
+    let report = fixture.run("cli-completed-change").await.unwrap();
+    std::fs::write(fixture.root.join("validate.sh"), "exit 1\n").unwrap();
+    assert!(fixture.admit_async(&report, &["src/generated.rs", "validate.sh"])
+        .await.unwrap_err().contains("policy changed"));
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_hook_cannot_add_unreviewed_content_to_verified_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("[]");
+    let report = fixture.run("cli-completed-change").await.unwrap();
+    let hook = fixture.common.join("hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nprintf injected > injected.txt\ngit add injected.txt\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(fixture.admit_async(&report, &["src/generated.rs"]).await.unwrap_err()
+        .contains("actual commit differs"));
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(), 0);
+    assert_eq!(fixture.state().count("validation_failures").unwrap(), 1);
 }

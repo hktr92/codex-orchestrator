@@ -112,6 +112,7 @@ fn policy_snapshot(
     effective: &EffectiveTask,
     interactive: bool,
     validation_timeout_seconds: u64,
+    policy_digest: &str,
 ) -> String {
     let approval = if interactive && effective.approval_mode == "on-request" {
         "on-request"
@@ -123,20 +124,11 @@ fn policy_snapshot(
         "network_access":effective.network,
         "approval_policy":approval,
         "mode": if approval == "never" { "unattended" } else { "interactive" },
-        "validation_policy_sha256":validation_policy_digest(&effective.validation, validation_timeout_seconds),
+        "validation_policy_sha256":policy_digest,
         "validation_commands":effective.validation,
         "validation_timeout_seconds":validation_timeout_seconds,
     })
     .to_string()
-}
-
-fn validation_policy_digest(commands: &[Vec<String>], timeout_seconds: u64) -> String {
-    let canonical = serde_json::to_vec(&serde_json::json!({
-        "argv": commands,
-        "timeout_seconds": timeout_seconds,
-    }))
-    .expect("serializing validation policy is infallible");
-    format!("{:x}", sha2::Sha256::digest(canonical))
 }
 
 /// Execute one selected task. The executable path is the narrow runtime injection point used by
@@ -187,6 +179,16 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         ));
     }
 
+    let command_timeout = project.config.runtime.command_timeout_seconds;
+    let validation_policy = crate::validation::policy_digest(
+        &project.root, &effective.validation, command_timeout,
+    )?;
+    if crate::validation::policy_digest(
+        &workspace.path, &effective.validation, command_timeout,
+    )? != validation_policy {
+        return Err("workspace validation policy differs from project policy".into());
+    }
+
     // Unknown versions are admitted only after the actual non-model handshake and required
     // model/list check. A selected model and requested reasoning effort must be advertised.
     let version = controls::installed_version(
@@ -217,6 +219,12 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             effective.effort, effective.model
         ));
     }
+    workspace.verify_task_spec(&project, task)?;
+    if crate::validation::policy_digest(&workspace.path, &effective.validation, command_timeout)?
+        != validation_policy
+    {
+        return Err("validation policy changed before runtime start".into());
+    }
     let instructions = read_workspace_instructions(&workspace.path)?;
     let prompt = make_prompt(task, &instructions)?;
     let interactive = options.interactive
@@ -240,7 +248,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         workspace: &workspace,
         task,
         effective: &effective,
-        validation_timeout_seconds: project.config.runtime.request_timeout_seconds,
+        validation_timeout_seconds: command_timeout,
+        validation_policy_sha256: &validation_policy,
     };
     if !state
         .record_exists("projects", &project_id)
@@ -289,7 +298,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             policy: &policy_snapshot(
                 &effective,
                 interactive,
-                project.config.runtime.request_timeout_seconds,
+                command_timeout,
+                &validation_policy,
             ),
             code_head: Some(&current_head),
         })
@@ -590,6 +600,29 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     } else {
         outcome
     };
+    let mut candidate = None;
+    let outcome = if outcome == AgentOutcome::CompletedUnvalidated {
+        let snapshot = (|| {
+            let repo = GitRepository::discover(&workspace.path)?;
+            if repo.common_dir != workspace.common_dir {
+                return Err("workspace identity changed during execution".to_owned());
+            }
+            crate::validation::verify_candidate_identity(
+                &workspace.path, &workspace.branch, &workspace.head,
+            )?;
+            crate::validation::require_unstaged(&workspace.path)?;
+            crate::validation::candidate_digest(&workspace.path)
+        })();
+        match snapshot {
+            Ok(digest) => {
+                candidate = Some(digest);
+                outcome
+            }
+            Err(error) => AgentOutcome::Unknown(format!("cannot bind completed candidate: {error}")),
+        }
+    } else {
+        outcome
+    };
     let (runtime_status, attempt_status, execution_status) = match &outcome {
         AgentOutcome::CompletedUnvalidated => (
             RuntimeStatus::Completed,
@@ -621,9 +654,13 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     state
         .transition_attempt(&attempt_id, attempt_status)
         .map_err(|error| error.to_string())?;
-    state
-        .transition_execution(&execution_id, execution_status)
-        .map_err(|error| error.to_string())?;
+    if let Some(candidate) = candidate {
+        state.complete_candidate(&execution_id, &candidate)
+            .map_err(|error| error.to_string())?;
+    } else {
+        state.transition_execution(&execution_id, execution_status)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(report(
         (execution_id, attempt_id, session_id),
         (provider_session_id, Some(turn_id.0)),
@@ -638,6 +675,7 @@ struct ReportContext<'a> {
     task: &'a TaskSpec,
     effective: &'a EffectiveTask,
     validation_timeout_seconds: u64,
+    validation_policy_sha256: &'a str,
 }
 
 fn report(
@@ -664,10 +702,7 @@ fn report(
             context.task.metadata.id, context.task.sha256
         ),
         spec_sha256: context.task.sha256.clone(),
-        validation_policy_sha256: validation_policy_digest(
-            &context.effective.validation,
-            context.validation_timeout_seconds,
-        ),
+        validation_policy_sha256: context.validation_policy_sha256.to_owned(),
         validation_commands: context.effective.validation.clone(),
         validation_timeout_seconds: context.validation_timeout_seconds,
         outcome,

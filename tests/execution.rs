@@ -173,6 +173,19 @@ async fn cancelled_required_input_and_unknown_terminal_do_not_report_success() {
 async fn later_execution_creates_a_separate_session_without_reusing_execution_identity() {
     let fixture = Fixture::new("");
     let first = fixture.run("cli-completed").await.unwrap();
+    let blocked = fixture.run("cli-completed").await.unwrap_err();
+    assert!(blocked.contains("unresolved execution"));
+    let request = codex_orchestrator::validation::request_from_state(
+        &fixture.root, &first.execution_id,
+    ).unwrap();
+    codex_orchestrator::validation::admit_validate_commit(
+        &fixture.root,
+        &request,
+        codex_orchestrator::validation::Admission {
+            admitted: true,
+            reviewed_paths: vec![],
+        },
+    ).await.unwrap();
     let second = fixture.run("cli-completed").await.unwrap();
     assert_ne!(first.execution_id, second.execution_id);
     assert_ne!(first.attempt_id, second.attempt_id);
