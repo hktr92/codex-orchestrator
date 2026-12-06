@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub const MAX_LOG_EVENTS: i64 = 1000;
 pub const MAX_LOG_DETAIL_BYTES: usize = 2048;
@@ -601,7 +601,7 @@ impl RepositoryState {
         &self,
         task_id: Option<&str>,
     ) -> Result<Vec<ExecutionSummary>, StateError> {
-        let mut statement = self.connection.prepare("SELECT tr.task_id,e.id,e.status,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id WHERE rs.execution_id=e.id ORDER BY pt.ordinal DESC LIMIT 1), (SELECT SUM((SELECT pt.cumulative_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_cached_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_output_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_reasoning_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_total_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT CASE WHEN exit_code=0 THEN 'passed' ELSE 'failed' END FROM validation_evidence ve WHERE ve.execution_id=e.id ORDER BY ve.created_at DESC LIMIT 1),NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at").map_err(StateError::Sql)?;
+        let mut statement = self.connection.prepare("SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id WHERE rs.execution_id=e.id ORDER BY pt.ordinal DESC LIMIT 1), (SELECT SUM((SELECT pt.cumulative_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_cached_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_output_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_reasoning_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_total_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT CASE WHEN exit_code=0 THEN 'passed' ELSE 'failed' END FROM validation_evidence ve WHERE ve.execution_id=e.id ORDER BY ve.created_at DESC LIMIT 1),NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at").map_err(StateError::Sql)?;
         let rows = statement.query_map([task_id], |r| {
             Ok(ExecutionSummary {
                 task_id: r.get(0)?,
@@ -769,7 +769,7 @@ impl RepositoryState {
         execution_id: &str,
     ) -> Result<Option<ValidationContext>, StateError> {
         let context = self.connection.query_row(
-            "SELECT e.id,e.status,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1",
+            "SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1",
             [execution_id],
             |row| Ok(ValidationContext {
                 execution_id: row.get(0)?,
@@ -841,7 +841,7 @@ impl RepositoryState {
         workspace_path: &Path,
     ) -> Result<bool, StateError> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE (w.id=?1 OR w.path=?2) AND e.status IN ('running','unknown','agent_succeeded','validation_failed'))",
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE (w.id=?1 OR w.path=?2) AND e.status IN ('running','unknown','agent_succeeded','validation_failed','interrupted','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id))",
             params![workspace_id, workspace_path.to_string_lossy().as_ref()],
             |row| row.get(0),
         )?)
@@ -911,10 +911,39 @@ impl RepositoryState {
 
     pub fn has_unresolved_task_execution(&self, task_id: &str) -> Result<bool, StateError> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown'))",
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id))",
             [task_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// Persist the whole attempt reservation before any side-effecting provider request.
+    pub(crate) fn begin_recovery_attempt(&mut self, context: &RecoveryContext, attempt: &str, session: &str, turn: &str, digest: &str, mode: &str) -> Result<(),StateError> {
+        let tx=self.connection.transaction()?;
+        let current:String=tx.query_row("SELECT status FROM executions WHERE id=?1 AND id NOT IN (SELECT execution_id FROM abandoned_executions)",[&context.execution_id],|r|r.get(0))?;
+        if current!=context.status || !matches!(current.as_str(),"agent_failed"|"interrupted"|"agent_succeeded"|"validation_failed") {
+            return Err(StateError::Git("execution is not eligible for explicit continuation".into()));
+        }
+        let now=now_ms()?;
+        let ordinal:i64=tx.query_row("SELECT COALESCE(MAX(ordinal),0)+1 FROM attempts WHERE execution_id=?1",[&context.execution_id],|r|r.get(0))?;
+        let mut policy:serde_json::Value=serde_json::from_str(&context.policy_snapshot).map_err(|e|StateError::Git(e.to_string()))?;
+        if let Some(obj)=policy.as_object_mut(){obj.remove("candidate_sha256");}
+        tx.execute("UPDATE executions SET status='running',policy_snapshot=?2,updated_at=?3 WHERE id=?1",params![context.execution_id,policy.to_string(),now])?;
+        tx.execute("INSERT INTO attempts(id,execution_id,ordinal,status,created_at,updated_at) VALUES (?1,?2,?3,'running',?4,?4)",params![attempt,context.execution_id,ordinal,now])?;
+        tx.execute("INSERT INTO runtime_sessions(id,execution_id,attempt_id,provider,status,created_at,updated_at) VALUES (?1,?2,?3,'codex-app-server','running',?4,?4)",params![session,context.execution_id,attempt,now])?;
+        tx.execute("INSERT INTO provider_turns(id,runtime_session_id,ordinal,status,created_at,updated_at) VALUES (?1,?2,1,'running',?3,?3)",params![turn,session,now])?;
+        let evidence=serde_json::json!({"prior_session":context.provider_session_id,"prior_turn":context.provider_turn_id,"reviewed_candidate_sha256":digest,"mode":mode}).to_string();
+        tx.execute("INSERT INTO reconciliation_events(id,execution_id,action,provenance,created_at) VALUES (?1,?2,?3,?4,?5)",params![attempt,context.execution_id,mode,evidence.as_bytes(),now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn abandon(&mut self, context:&RecoveryContext, reason:&str) -> Result<(),StateError> {
+        if reason.trim().is_empty() || !matches!(context.status.as_str(),"agent_failed"|"interrupted"|"agent_succeeded"|"validation_failed") || !matches!(context.turn_status.as_str(),"completed"|"failed"|"interrupted") {
+            return Err(StateError::Git("abandon requires a known terminal turn and owner reason".into()));
+        }
+        self.connection.execute("INSERT INTO abandoned_executions(execution_id,reason,created_at) VALUES (?1,?2,?3)",params![context.execution_id,reason,now_ms()?])?;
+        Ok(())
     }
 
     pub fn recovery_context(
@@ -922,7 +951,7 @@ impl RepositoryState {
         execution_id: &str,
     ) -> Result<Option<RecoveryContext>, StateError> {
         Ok(self.connection.query_row(
-            "SELECT e.id,e.status,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1",
+            "SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1",
             [execution_id],
             |row| Ok(RecoveryContext {
                 execution_id: row.get(0)?, status: row.get(1)?, project_root: row.get(2)?,
@@ -1352,6 +1381,12 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         let tx = connection.transaction()?;
         tx.execute_batch("CREATE TABLE historical_evidence(task_id TEXT NOT NULL,code_head TEXT NOT NULL,policy_revision TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(task_id,code_head,policy_revision)); CREATE TABLE publication(branch TEXT PRIMARY KEY,head TEXT NOT NULL,status TEXT NOT NULL,detail TEXT); CREATE TABLE commit_intents(execution_id TEXT PRIMARY KEY REFERENCES executions(id),parent TEXT NOT NULL,tree TEXT NOT NULL); CREATE TABLE validation_failure_history(id INTEGER PRIMARY KEY AUTOINCREMENT,execution_id TEXT NOT NULL REFERENCES executions(id),evidence BLOB NOT NULL,created_at INTEGER NOT NULL);")?;
         tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if version < 8 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("ALTER TABLE commit_intents ADD COLUMN evidence TEXT; CREATE TABLE abandoned_executions(execution_id TEXT PRIMARY KEY REFERENCES executions(id),reason TEXT NOT NULL,created_at INTEGER NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
     }
     Ok(())

@@ -165,8 +165,10 @@ impl EvidenceStore {
         let Some(connection) = &self.connection else {
             return Ok(Vec::new());
         };
-        let mut statement = connection.prepare("SELECT DISTINCT e.status FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') ORDER BY e.status")
-            .map_err(|error| format!("read unresolved executions: {error}"))?;
+        let version:i64=connection.pragma_query_value(None,"user_version",|r|r.get(0)).map_err(|e|e.to_string())?;
+        let sql="SELECT DISTINCT e.status FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) ORDER BY e.status";
+        let sql=if version<8 {sql.replace(" AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id)","")}else{sql.to_owned()};
+        let mut statement=connection.prepare(&sql).map_err(|error|format!("read unresolved executions: {error}"))?;
         let rows = statement
             .query_map([id], |row| row.get::<_, String>(0))
             .map_err(|error| format!("query unresolved executions: {error}"))?;
@@ -177,8 +179,10 @@ impl EvidenceStore {
         let Some(connection) = &self.connection else {
             return Ok(Vec::new());
         };
-        let mut statement = connection.prepare("SELECT DISTINCT e.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE w.path=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') ORDER BY e.status")
-            .map_err(|error| format!("read unresolved workspace executions: {error}"))?;
+        let version:i64=connection.pragma_query_value(None,"user_version",|r|r.get(0)).map_err(|e|e.to_string())?;
+        let sql="SELECT DISTINCT e.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE w.path=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) ORDER BY e.status";
+        let sql=if version<8 {sql.replace(" AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id)","")}else{sql.to_owned()};
+        let mut statement=connection.prepare(&sql).map_err(|error|format!("read unresolved workspace executions: {error}"))?;
         let rows = statement
             .query_map([path.to_string_lossy().as_ref()], |row| {
                 row.get::<_, String>(0)

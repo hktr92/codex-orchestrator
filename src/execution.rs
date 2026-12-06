@@ -397,6 +397,26 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         .create_provider_turn(&turn_record_id, &session_id, 1, None)
         .map_err(|error| error.to_string())?;
 
+    execute_attempt(&options, &project, &mut state, report_context, AttemptPlan {
+        execution_id, attempt_id, session_id, turn_record_id, prompt, interactive,
+        resume:None,
+    }).await
+}
+
+struct AttemptPlan {
+    execution_id:String,
+    attempt_id:String,
+    session_id:String,
+    turn_record_id:String,
+    prompt:String,
+    interactive:bool,
+    resume:Option<String>,
+}
+
+async fn execute_attempt(options:&RunOptions, project:&Project, state:&mut RepositoryState, report_context:ReportContext<'_>, plan:AttemptPlan)->Result<RunReport,String>{
+    let AttemptPlan {execution_id,attempt_id,session_id,turn_record_id,prompt,interactive,resume}=plan;
+    let workspace=report_context.workspace;
+    let effective=report_context.effective;
     let provider_policy = RuntimePolicy {
         mode: if interactive {
             ApprovalMode::Interactive
@@ -438,7 +458,11 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         }
     };
 
-    let provider_session_id = match adapter.start_thread().await {
+    let started = if let Some(id)=resume {
+        let thread=ThreadId(id);
+        adapter.resume_thread(thread.clone()).await.map(|_|thread)
+    }else{adapter.start_thread().await};
+    let provider_session_id = match started {
         Ok(ThreadId(id)) => {
             state
                 .set_runtime_session_id(&session_id, &id)
@@ -1081,6 +1105,69 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
     } else {
         format!("reconciled provider turn as {status}")
     })
+}
+
+/// Explicit, task-owned follow-up. No automatic replay after ambiguous remote outcome.
+pub async fn recover_attempt(root:&Path,execution_id:&str,codex_executable:PathBuf,digest:&str,resume:bool,abandon_reason:Option<&str>)->Result<Option<RunReport>,String>{
+    let project=Project::load(root)?;
+    let _lock=RepositoryState::lock_repository(&project.root).map_err(|e|e.to_string())?;
+    let mut state=RepositoryState::open(&project.root).map_err(|e|e.to_string())?;
+    let context=state.recovery_context(execution_id).map_err(|e|e.to_string())?.ok_or("execution has no owned provider history")?;
+    if !matches!(context.status.as_str(),"agent_failed"|"interrupted"|"agent_succeeded"|"validation_failed") || !matches!(context.turn_status.as_str(),"completed"|"failed"|"interrupted"){
+        return Err("resolve unknown or active provider outcome first; no automatic replay".into());
+    }
+    if context.project_root!=project.root.to_string_lossy(){return Err("project ownership mismatch".into());}
+    let task=project.tasks.iter().find(|t|t.metadata.id==context.task_id).ok_or("task no longer present")?;
+    if task.bytes!=context.spec_bytes{return Err("task revision changed".into());}
+    let path=PathBuf::from(&context.workspace_path).canonicalize().map_err(|e|e.to_string())?;
+    let repo=GitRepository::discover(&path)?;
+    if repo.root!=path || repo.common_dir!=state.paths().common_dir{return Err("workspace ownership mismatch".into());}
+    let mut identity=sha2::Sha256::new();
+    identity.update(repo.common_dir.as_os_str().as_encoded_bytes());identity.update([0]);identity.update(path.as_os_str().as_encoded_bytes());identity.update([0]);identity.update(context.branch.as_bytes());
+    if format!("ws-{:x}",identity.finalize())!=context.workspace_id{return Err("workspace identity changed".into());}
+    let head=git_text(&path,&["rev-parse","HEAD"])?;
+    if git_text(&path,&["branch","--show-current"])?!=context.branch{return Err("branch changed".into());}
+    // Abandonment never removes local files. A continuation must still be at the original parent.
+    if abandon_reason.is_none() && head!=context.initial_head{return Err("HEAD changed; use exact committed recovery instead".into());}
+    let relative=task.path.strip_prefix(&project.root).map_err(|e|e.to_string())?;
+    if std::fs::read(path.join(relative)).map_err(|e|e.to_string())?!=task.bytes{return Err("workspace spec changed".into());}
+    crate::validation::require_unstaged(&path)?;
+    if crate::validation::candidate_digest(&path)?!=digest{return Err("reviewed candidate fingerprint mismatch".into());}
+    let policy:Value=serde_json::from_str(&context.policy_snapshot).map_err(|e|e.to_string())?;
+    let model=policy["model"].as_str().ok_or("stored model missing")?;
+    let effort=policy["effort"].as_str().ok_or("stored effort missing")?;
+    let effective=project.effective(task,Some(model),Some(effort))?;
+    let seconds=project.config.runtime.command_timeout_seconds;
+    let policy_hash=crate::validation::policy_digest(&project.root,&effective.validation,seconds)?;
+    if policy["validation_policy_sha256"].as_str()!=Some(&policy_hash) || crate::validation::policy_digest(&path,&effective.validation,seconds)?!=policy_hash{return Err("validation policy changed".into());}
+    let old_thread=context.provider_session_id.as_ref().ok_or("provider session unknown")?;
+    let old_turn=context.provider_turn_id.as_ref().ok_or("provider turn unknown")?;
+    // Non-model history check: no newer or active turn can be silently adopted.
+    let mut config=controls::default_config(&codex_executable,&path);
+    config.startup_timeout=Duration::from_secs(project.config.runtime.startup_timeout_seconds);
+    config.request_timeout=Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    config.shutdown_timeout=Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
+    let adapter=CodexAdapter::connect(config,RuntimePolicy{mode:ApprovalMode::Unattended,network_access:false,cwd:path.clone(),model:model.to_owned()}).await.map_err(|e|e.to_string())?;
+    let history=adapter.read_thread(&ThreadId(old_thread.clone())).await;
+    adapter.shutdown().await;
+    let history=history.map_err(|e|e.to_string())?;
+    let latest=history.pointer("/thread/turns").and_then(Value::as_array).and_then(|turns|turns.last()).ok_or("missing provider turn history")?;
+    if history.pointer("/thread/status/type").and_then(Value::as_str)!=Some("idle") || latest["id"].as_str()!=Some(old_turn) || latest["status"].as_str()!=Some(&context.turn_status){return Err("provider thread is not confirmed idle at the recorded terminal turn".into());}
+    if let Some(reason)=abandon_reason{
+        state.abandon(&context,reason).map_err(|e|e.to_string())?;
+        return Ok(None);
+    }
+    if crate::validation::candidate_digest(&path)?!=digest || git_text(&path,&["rev-parse","HEAD"])?!=context.initial_head{return Err("candidate changed during recovery checks".into());}
+    let workspace=crate::workspace::Workspace{id:context.workspace_id.clone(),path:path.clone(),common_dir:repo.common_dir,branch:context.branch.clone(),base_ref:format!("refs/heads/{}",project.config.base_branch),base_commit:head.clone(),head,strategy:if project.config.workspace.strategy=="batch-worktree"{crate::workspace::WorkspaceStrategy::BatchWorktree}else{crate::workspace::WorkspaceStrategy::ExistingCheckout}};
+    let options=RunOptions{project_root:project.root.clone(),task_id:task.metadata.id.clone(),codex_executable,interactive:false,model_override:None,effort_override:None};
+    // Keep recovery unattended; never broaden stored network/approval policy.
+    if policy["network_access"].as_bool()!=Some(effective.network){return Err("network policy changed".into());}
+    let instructions=read_workspace_instructions(&path)?;
+    let prompt=format!("Continue the explicitly reviewed existing candidate. Preserve its changes; address remaining task requirements.\n\n{}",make_prompt(task,&instructions)?);
+    let attempt_id=new_id("attempt");let session_id=new_id("session");let turn_record_id=new_id("provider-turn");
+    state.begin_recovery_attempt(&context,&attempt_id,&session_id,&turn_record_id,digest,if resume{"resume"}else{"continue"}).map_err(|e|e.to_string())?;
+    let report_context=ReportContext{workspace:&workspace,task,effective:&effective,validation_timeout_seconds:seconds,validation_policy_sha256:&policy_hash};
+    execute_attempt(&options,&project,&mut state,report_context,AttemptPlan{execution_id:execution_id.to_owned(),attempt_id,session_id,turn_record_id,prompt,interactive:false,resume:resume.then(||old_thread.clone())}).await.map(Some)
 }
 
 #[derive(Clone, Copy)]

@@ -590,6 +590,8 @@ pub async fn admit_validate_commit(
             check_snapshot(&repository.root, report)?;
             verify_spec_and_policy(&project_root, report)?;
             let tree = git_text(&repository.root, &["write-tree"])?;
+            let intent=serde_json::json!({"candidate_sha256":report.candidate_sha256,"reviewed_paths":reviewed,"candidate_commands":candidate_results,"spec_sha256":report.spec_sha256,"validation_policy_sha256":report.validation_policy_sha256}).to_string();
+            state.connection().execute("INSERT INTO commit_intents(execution_id,parent,tree,evidence) VALUES (?1,?2,?3,?4) ON CONFLICT(execution_id) DO UPDATE SET parent=excluded.parent,tree=excluded.tree,evidence=excluded.evidence",rusqlite::params![report.execution_id,candidate,tree,intent]).map_err(|e|e.to_string())?;
             let committed = git(
                 &repository.root,
                 &[
@@ -722,4 +724,36 @@ fn safe_path(value: &str) -> bool {
         && path
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// Recover only a clean exact host commit proven by a pre-commit durable intent.
+pub async fn retry_committed(root:&Path,execution_id:&str,expected_head:&str)->Result<ValidationOutcome,String>{
+    let project=Project::load(root)?;
+    let _lock=RepositoryState::lock_repository(&project.root).map_err(|e|e.to_string())?;
+    let mut state=RepositoryState::open(&project.root).map_err(|e|e.to_string())?;
+    let report=request_from_locked_state(&project.root,execution_id,&state)?;
+    let repo=GitRepository::discover(&report.workspace_path)?;
+    if repo.root!=report.workspace_path || repo.common_dir!=state.paths().common_dir{return Err("workspace ownership mismatch".into());}
+    let (parent,tree,raw):(String,String,Option<String>)=state.connection().query_row("SELECT parent,tree,evidence FROM commit_intents WHERE execution_id=?1",[execution_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|format!("no durable host commit intent: {e}"))?;
+    let intent:serde_json::Value=serde_json::from_str(&raw.ok_or("missing reviewed commit intent")?).map_err(|e|e.to_string())?;
+    if parent!=report.initial_head || intent["candidate_sha256"]!=report.candidate_sha256 || intent["validation_policy_sha256"]!=report.validation_policy_sha256 || intent["spec_sha256"]!=report.spec_sha256{return Err("commit intent differs from admitted execution".into());}
+    verify_candidate_identity(&repo.root,&report.branch,expected_head)?;
+    if git_text(&repo.root,&["rev-list","--parents","-n","1","HEAD"])?!=format!("{expected_head} {parent}") || git_text(&repo.root,&["rev-parse","HEAD^{tree}"])?!=tree || !changed_paths(&repo.root)?.is_empty(){return Err("commit is not the exact clean host-produced tree".into());}
+    verify_spec_and_policy(&project.root,&report)?;
+    let results=run_commands(&report.validation_commands,&repo.root,Duration::from_secs(report.validation_timeout_seconds)).await;
+    let checked=(||{
+        ensure_passed(&results,"post-commit retry")?;
+        verify_candidate_identity(&repo.root,&report.branch,expected_head)?;
+        if !changed_paths(&repo.root)?.is_empty(){return Err("retry mutated workspace".into());}
+        verify_spec_and_policy(&project.root,&report)
+    })();
+    if let Err(error)=checked{
+        let failure=serde_json::json!({"phase":"post-commit-retry","error":error,"observed_head":expected_head,"commands":results}).to_string();
+        state.record_validation_failure(execution_id,failure.as_bytes()).map_err(|e|e.to_string())?;
+        return Err(error);
+    }
+    let evidence=serde_json::json!({"schema_version":2,"task_id":report.task_id,"workspace_id":report.workspace_id,"task_revision_id":report.task_revision_id,"spec_sha256":report.spec_sha256,"validation_policy_sha256":report.validation_policy_sha256,"candidate_sha256":report.candidate_sha256,"candidate_head":parent,"commit_head":expected_head,"commit_tree":tree,"reviewed_paths":intent["reviewed_paths"],"candidate_commands":intent["candidate_commands"],"committed_commands":results,"human_acceptance":null,"provenance":"explicit-committed-retry"}).to_string();
+    let evidence_id=format!("validation-{execution_id}");
+    state.record_validation(ValidationRecord{id:&evidence_id,execution_id,task_revision_id:&report.task_revision_id,policy_revision:&report.validation_policy_sha256,code_head:expected_head,command:"host-committed-retry",exit_code:Some(0),evidence:evidence.as_bytes()}).map_err(|e|e.to_string())?;
+    Ok(ValidationOutcome::Validated{evidence_id,commit_head:expected_head.to_owned()})
 }

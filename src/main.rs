@@ -26,6 +26,33 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(args.first().map(String::as_str),Some("resume"|"continue"|"abandon")) {
+        validate_flags(&args,&["--root","--execution","--codex","--review-candidate-sha256","--reason"],&[])?;
+        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
+        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+        let reason=value("--reason");
+        if (args[0]=="abandon")!=reason.is_some(){return Err("--reason required only for abandon".into());}
+        let result=codex_orchestrator::execution::recover_attempt(&root,&value("--execution").ok_or("missing execution")?,value("--codex").map(PathBuf::from).unwrap_or_else(||"codex".into()),&value("--review-candidate-sha256").ok_or("explicit reviewed fingerprint required")?,args[0]=="resume",reason.as_deref()).await?;
+        if let Some(report)=result{return print_run_report(report);}
+        println!("execution abandoned; local changes retained");
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("validate-commit") {
+        validate_flags(&args,&["--root","--execution","--head"],&["--admit"])?;
+        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
+        if !args.iter().any(|a|a=="--admit"){return Err("explicit --admit required".into());}
+        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+        let id=value("--execution").ok_or("missing execution")?;
+        let result=codex_orchestrator::validation::retry_committed(&root,&id,&value("--head").ok_or("missing exact head")?).await?;
+        println!("{result:?}");
+        let project=codex_orchestrator::project::Project::load(&root)?;
+        if project.config.workspace.strategy=="batch-worktree"{
+            let state=codex_orchestrator::state::RepositoryState::open_read_only(&root)?.ok_or("missing state")?;
+            let task=state.validation_context(&id)?.ok_or("missing execution")?.task_id;
+            if let Err(error)=codex_orchestrator::publication::publish_task(&root,&task).await{return Err(Box::new(ExitSignal(6,format!("local validation preserved: {error}"))));}
+        }
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("publish-only") {
         validate_flags(&args,&["--root","--task"],&[])?;
         let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
@@ -385,6 +412,10 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         effort_override: value("--effort"),
     })
     .await?;
+    print_run_report(report)
+}
+
+fn print_run_report(report:codex_orchestrator::execution::RunReport)->Result<(),Box<dyn std::error::Error>>{
     println!("task_id: {}", report.task_id);
     println!("execution_id: {}", report.execution_id);
     println!("workspace_id: {}", report.workspace_id);

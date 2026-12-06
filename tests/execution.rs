@@ -264,13 +264,11 @@ async fn later_execution_creates_a_separate_session_without_reusing_execution_id
     )
     .await
     .unwrap();
-    let second = fixture.run("cli-completed").await.unwrap();
-    assert_ne!(first.execution_id, second.execution_id);
-    assert_ne!(first.attempt_id, second.attempt_id);
-    assert_ne!(first.session_id, second.session_id);
+    let error = fixture.run("cli-completed").await.unwrap_err();
+    assert!(error.contains("already validated"));
     let state = fixture.state();
-    assert_eq!(state.count("runtime_sessions").unwrap(), 2);
-    assert_eq!(state.count("provider_turns").unwrap(), 2);
+    assert_eq!(state.count("runtime_sessions").unwrap(), 1);
+    assert_eq!(state.count("provider_turns").unwrap(), 1);
 }
 
 #[tokio::test]
