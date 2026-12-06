@@ -26,6 +26,15 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().map(String::as_str) == Some("revalidate-legacy") {
+        validate_flags(&args, &["--root","--task","--legacy-head","--owner"], &["--admit"])?;
+        let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i+1)).cloned();
+        if !args.iter().any(|a| a == "--admit") { return Err("explicit --admit required".into()); }
+        let root = value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+        let head = codex_orchestrator::historical::revalidate(&root,&value("--task").ok_or("missing task")?,&value("--legacy-head").ok_or("missing legacy head")?,&value("--owner").ok_or("missing owner")?).await?;
+        println!("historical revalidation passed: {head}");
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("import-legacy") {
         return run_legacy_import(&args);
     }

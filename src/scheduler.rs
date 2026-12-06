@@ -143,8 +143,23 @@ impl EvidenceStore {
                 })
             })
             .map_err(|error| format!("query validation evidence: {error}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("read validation evidence row: {error}"))
+        let mut result = rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read validation evidence row: {error}"))?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_evidence')",
+            [], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if exists {
+            let mut statement = connection.prepare(
+                "SELECT code_head,policy_revision,evidence FROM historical_evidence WHERE task_id=?1"
+            ).map_err(|error| error.to_string())?;
+            let historical = statement.query_map([id], |row| Ok(EvidenceRow {
+                status: "validated".into(), code_head: row.get(0)?,
+                policy_revision: row.get(1)?, exit_code: Some(0), evidence: row.get(2)?,
+            })).map_err(|error| error.to_string())?;
+            result.extend(historical.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?);
+        }
+        Ok(result)
     }
     fn unresolved(&self, id: &str) -> Result<Vec<String>, String> {
         let Some(connection) = &self.connection else {
@@ -222,6 +237,7 @@ pub fn require_ready(
     target_branch: Option<&str>,
     store: &EvidenceStore,
 ) -> Result<(), String> {
+    TaskGraph::from_tasks(&project.tasks)?;
     let task = project
         .tasks
         .iter()
@@ -237,11 +253,7 @@ pub fn require_ready(
             "task {task_id} has an unresolved execution; refusing an automatic replay"
         ));
     }
-    if status
-        .blocked_reasons
-        .iter()
-        .any(|reason| reason.starts_with("dependency "))
-    {
+    if !status.eligible {
         return Err(format!(
             "task {task_id} is not ready: {}",
             status.blocked_reasons.join("; ")
@@ -324,6 +336,15 @@ fn evaluate_task(
     }
     result.blocked_reasons.extend(observed);
     result.validated = has_valid_evidence(project, task, repository, &target, store, false)?;
+    // A retired merged batch may point to an older commit than the integrated
+    // base on which the owner revalidated its historical result.
+    let base_ref = format!("refs/heads/{}", project.config.base_branch);
+    if !result.validated && target_branch.is_none() && project.config.workspace.strategy == "batch-worktree" {
+        let base = resolve_ref(repository, &base_ref)?;
+        if is_ancestor(repository, &target, &base)? {
+            result.validated = has_valid_evidence(project, task, repository, &base, store, false)?;
+        }
+    }
     if result.validated {
         result.eligible = false;
         result
@@ -356,7 +377,10 @@ fn planned_workspace_path(project: &Project, task: &TaskSpec, repository: &Path)
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let checkout = repository;
+    let Ok(repo) = crate::workspace::GitRepository::discover(repository) else {
+        return repository.to_path_buf();
+    };
+    let checkout = repo.common_dir.parent().unwrap_or(repository);
     let name = checkout.file_name().unwrap_or_default();
     let mut sibling = name.to_os_string();
     sibling.push("-worktrees");
@@ -434,6 +458,7 @@ fn has_valid_evidence_inner(
             .unresolved_workspace(&planned_workspace_path(project, task, repository))?
             .is_empty()
     {
+        visiting.remove(&task.metadata.id);
         return Ok(false);
     }
     let effective = project.effective(task, None, None)?;

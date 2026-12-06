@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 pub const MAX_LOG_EVENTS: i64 = 1000;
 pub const MAX_LOG_DETAIL_BYTES: usize = 2048;
@@ -368,6 +368,10 @@ impl RepositoryState {
     }
 
     /// Acquire exactly the lock file and flock mode used by task.py. The file is never removed.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     pub fn try_lock(&self) -> Result<RepositoryLock, StateError> {
         RepositoryLock::try_acquire(&self.paths.lock)
     }
@@ -882,16 +886,16 @@ impl RepositoryState {
             [execution_id],
             |row| row.get(0),
         )?;
-        transition(
-            "execution",
-            Some(status),
-            "validation_failed",
-            ExecutionStatus::parse,
-            ExecutionStatus::permits,
-        )?;
+        if status != "validation_failed" {
+            transition("execution", Some(status), "validation_failed", ExecutionStatus::parse, ExecutionStatus::permits)?;
+        }
         let now = now_ms()?;
         tx.execute(
-            "INSERT INTO validation_failures(execution_id,evidence,created_at) VALUES (?1,?2,?3)",
+            "INSERT INTO validation_failure_history(execution_id,evidence,created_at) VALUES (?1,?2,?3)",
+            params![execution_id, evidence, now],
+        )?;
+        tx.execute(
+            "INSERT INTO validation_failures(execution_id,evidence,created_at) VALUES (?1,?2,?3) ON CONFLICT(execution_id) DO NOTHING",
             params![execution_id, evidence, now],
         )?;
         tx.execute(
@@ -1339,6 +1343,12 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         let tx = connection.transaction()?;
         tx.execute_batch("CREATE TABLE legacy_imports(source_identity TEXT PRIMARY KEY,source_sha256 TEXT NOT NULL,row_digest TEXT NOT NULL,rows_json TEXT NOT NULL,runs_count INTEGER NOT NULL,turns_count INTEGER NOT NULL,verified_count INTEGER NOT NULL,orphan_turns INTEGER NOT NULL,imported_at INTEGER NOT NULL);")?;
         tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+    if version < 7 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("CREATE TABLE historical_evidence(task_id TEXT NOT NULL,code_head TEXT NOT NULL,policy_revision TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(task_id,code_head,policy_revision)); CREATE TABLE publication(branch TEXT PRIMARY KEY,head TEXT NOT NULL,status TEXT NOT NULL,detail TEXT); CREATE TABLE commit_intents(execution_id TEXT PRIMARY KEY REFERENCES executions(id),parent TEXT NOT NULL,tree TEXT NOT NULL); CREATE TABLE validation_failure_history(id INTEGER PRIMARY KEY AUTOINCREMENT,execution_id TEXT NOT NULL REFERENCES executions(id),evidence BLOB NOT NULL,created_at INTEGER NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 7)?;
         tx.commit()?;
     }
     Ok(())

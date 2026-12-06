@@ -188,6 +188,7 @@ fn policy_snapshot(
 /// offline fake-process tests; no other runtime is started by this lifecycle.
 pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     let project = Project::load(&options.project_root)?;
+    crate::scheduler::TaskGraph::from_tasks(&project.tasks)?;
     let task = project
         .tasks
         .iter()
@@ -202,6 +203,8 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     let repository = GitRepository::discover(&project.root)?;
     let _lock =
         RepositoryState::lock_repository(&project.root).map_err(|error| error.to_string())?;
+    let evidence = crate::scheduler::EvidenceStore::open(&project.root)?;
+    crate::scheduler::require_ready(&project, &task.metadata.id, &project.root, None, &evidence)?;
     let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
     let workspace = repository.resolve_workspace(&project, task)?;
     let target_branch = if workspace.branch.is_empty() {
