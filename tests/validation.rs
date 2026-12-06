@@ -493,3 +493,19 @@ async fn previously_reconstructed_request_cannot_be_admitted_twice() {
     );
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 1);
 }
+
+#[tokio::test]
+async fn explicit_post_commit_retry_checks_durable_tree_and_keeps_failures(){
+    let fixture=Fixture::new("[[\"bash\",\"-c\",\"test \\\"$(git log -1 --format=%s)\\\" = fixture || test -f .git/info/recovery-pass\"]]");
+    let report=fixture.run("cli-completed-change").await.unwrap();
+    assert!(fixture.admit_async(&report,&["src/generated.rs"]).await.unwrap_err().contains("post-commit validation failed"));
+    let head=fixture.head();
+    assert_ne!(head,report.initial_head);
+    assert!(validation::retry_committed(&fixture.root,&report.execution_id,&report.initial_head).await.is_err());
+    assert!(validation::retry_committed(&fixture.root,&report.execution_id,&head).await.is_err());
+    std::fs::write(fixture.root.join(".git/info/recovery-pass"),"allow retry").unwrap();
+    let outcome=validation::retry_committed(&fixture.root,&report.execution_id,&head).await.unwrap();
+    assert!(matches!(outcome,ValidationOutcome::Validated{commit_head,..} if commit_head==head));
+    assert_eq!(fixture.state().count("validation_failure_history").unwrap(),2);
+    assert_eq!(fixture.state().count("validation_evidence").unwrap(),1);
+}

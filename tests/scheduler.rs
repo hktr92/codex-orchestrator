@@ -448,3 +448,31 @@ fn fully_validated_graph_is_distinct_from_no_ready_work() {
     assert!(plan.eligible_ids.is_empty());
     assert!(plan.next.is_none());
 }
+
+#[tokio::test]
+async fn imported_merged_prerequisite_requires_explicit_historical_revalidation(){
+    let fixture=Fixture::new("batch-worktree");
+    let legacy_head=fixture.git(&["rev-parse","HEAD"]);
+    fixture.git(&["branch","batch/b1",&legacy_head]);
+    fixture.git(&["commit","--allow-empty","-m","integrated base"]);
+    let mut state=RepositoryState::open(&fixture.root).unwrap();
+    let source=state.paths().state_dir.join("usage.sqlite3");
+    let legacy=rusqlite::Connection::open(&source).unwrap();
+    legacy.execute_batch("CREATE TABLE runs(id INTEGER PRIMARY KEY,task TEXT NOT NULL,worktree TEXT NOT NULL,branch TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,mode TEXT NOT NULL,started REAL NOT NULL,ended REAL,session TEXT,result TEXT NOT NULL DEFAULT 'running',exit_code INTEGER,validation_seconds REAL,head TEXT,pr INTEGER); CREATE TABLE turns(run_id INTEGER NOT NULL,ordinal INTEGER NOT NULL,input_tokens INTEGER,cached_input_tokens INTEGER,output_tokens INTEGER,reasoning_output_tokens INTEGER,PRIMARY KEY(run_id,ordinal)); CREATE TABLE verified(task TEXT NOT NULL,head TEXT NOT NULL,worktree TEXT NOT NULL,verified_at REAL NOT NULL,PRIMARY KEY(task,head));").unwrap();
+    legacy.execute("INSERT INTO verified VALUES('B1-0001',?1,'/old/tree',1.0)",[&legacy_head]).unwrap();
+    drop(legacy);
+    assert!(fixture.plan(None).next.is_none());
+    let before=fs::read(&source).unwrap();
+    state.import_legacy(&source).unwrap();
+    assert!(fixture.plan(None).next.is_none());
+    drop(state);
+    let tested=codex_orchestrator::historical::revalidate(&fixture.root,"B1-0001",&legacy_head,"fixture owner").await.unwrap();
+    assert_eq!(tested,fixture.git(&["rev-parse","HEAD"]));
+    let plan=fixture.plan(None);
+    assert!(plan.tasks["B1-0001"].validated);
+    assert_eq!(plan.next.as_deref(),Some("B2-0001"));
+    let state=RepositoryState::open(&fixture.root).unwrap();
+    assert_eq!(state.count("executions").unwrap(),0);
+    assert_eq!(state.count("historical_evidence").unwrap(),1);
+    assert_eq!(fs::read(source).unwrap(),before);
+}

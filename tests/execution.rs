@@ -301,3 +301,43 @@ async fn another_task_cannot_take_over_an_unresolved_workspace() {
     assert!(blocked.contains("unresolved execution"));
     assert_eq!(fixture.state().count("executions").unwrap(), 1);
 }
+
+#[tokio::test]
+async fn explicit_resume_and_continuation_keep_execution_lineage() {
+    for (mode,resume) in [("cli-recovery-resume",true),("cli-recovery-continue",false)] {
+        let fixture=Fixture::new("");
+        let first=fixture.run("cli-completed").await.unwrap();
+        let view=codex_orchestrator::validation::inspect_candidate(&fixture.root,&first.execution_id).unwrap();
+        let digest=view["candidate_sha256"].as_str().unwrap();
+        let _guard=RUNTIME_ENV.lock().await;
+        unsafe{std::env::set_var("FAKE_APP_SERVER_MODE",mode)};
+        let next=execution::recover_attempt(&fixture.root,&first.execution_id,PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server")),digest,resume,None).await;
+        unsafe{std::env::remove_var("FAKE_APP_SERVER_MODE")};
+        let next=next.unwrap().unwrap();
+        assert_eq!(next.execution_id,first.execution_id);
+        assert_ne!(next.attempt_id,first.attempt_id);
+        assert_ne!(next.provider_turn_id,first.provider_turn_id);
+        assert_eq!(next.provider_session_id==first.provider_session_id,resume);
+        assert_eq!(next.outcome,AgentOutcome::CompletedUnvalidated);
+        assert_eq!(fixture.state().count("attempts").unwrap(),2);
+    }
+}
+
+#[tokio::test]
+async fn abandon_requires_confirmed_terminal_history_and_releases_candidate_reservation(){
+    let fixture=Fixture::new("");
+    let first=fixture.run("cli-completed").await.unwrap();
+    let view=codex_orchestrator::validation::inspect_candidate(&fixture.root,&first.execution_id).unwrap();
+    let digest=view["candidate_sha256"].as_str().unwrap();
+    let _guard=RUNTIME_ENV.lock().await;
+    unsafe{std::env::set_var("FAKE_APP_SERVER_MODE","cli-reconcile-active")};
+    let rejected=execution::recover_attempt(&fixture.root,&first.execution_id,PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server")),digest,false,Some("reviewed and rejected")).await;
+    unsafe{std::env::set_var("FAKE_APP_SERVER_MODE","cli-reconcile-completed")};
+    let accepted=execution::recover_attempt(&fixture.root,&first.execution_id,PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server")),digest,false,Some("reviewed and rejected")).await;
+    unsafe{std::env::remove_var("FAKE_APP_SERVER_MODE")};
+    assert!(rejected.is_err());
+    assert!(accepted.unwrap().is_none());
+    assert_eq!(fixture.state().count("abandoned_executions").unwrap(),1);
+    assert!(!fixture.state().has_unresolved_workspace_execution(&first.workspace_id,&first.workspace_path).unwrap());
+    assert_eq!(fixture.state().recovery_context(&first.execution_id).unwrap().unwrap().status,"abandoned");
+}

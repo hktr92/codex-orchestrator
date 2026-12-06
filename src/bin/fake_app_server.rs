@@ -107,7 +107,7 @@ fn main() {
                         json!([{"id":"turn_cli","status":status,"items":[]}])
                     };
                     emit(
-                        json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"],"status":{"type":thread_status},"turns":turns}}}),
+                        json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"],"cwd":std::env::current_dir().unwrap(),"status":{"type":thread_status},"turns":turns}}}),
                     );
                 }
                 "model/list" => emit(
@@ -117,11 +117,15 @@ fn main() {
                     emit(json!({"id":id,"error":{"code":-32601,"message":"unavailable"}}))
                 }
                 "thread/start" => emit(
-                    json!({"id":id,"result":{"thread":{"id":"thr_cli"},"cwd":message["params"]["cwd"],"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
+                    json!({"id":id,"result":{"thread":{"id":if mode=="cli-recovery-continue"{"thr_continued"}else{"thr_cli"}},"cwd":message["params"]["cwd"],"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
+                ),
+                "thread/resume" if mode=="cli-recovery-resume" => emit(
+                    json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"],"cwd":message["params"]["cwd"],"status":{"type":"idle"},"turns":[{"id":"turn_cli","status":"completed","items":[]}]},"cwd":message["params"]["cwd"],"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
                 ),
                 "turn/start" => {
+                    let turn_id=if matches!(mode.as_str(),"cli-recovery-resume"|"cli-recovery-continue"){"turn_next"}else{"turn_cli"};
                     emit(
-                        json!({"id":id,"result":{"turn":{"id":"turn_cli","status":"inProgress","items":[]}}}),
+                        json!({"id":id,"result":{"turn":{"id":turn_id,"status":"inProgress","items":[]}}}),
                     );
                     if matches!(mode.as_str(), "cli-requests" | "cli-input") {
                         if mode == "cli-input" {
@@ -141,7 +145,7 @@ fn main() {
                         std::fs::write(cwd.join("src/generated.rs"), "pub fn fixture() {}\n")
                             .unwrap();
                     }
-                    let mut params = json!({"threadId":"thr_cli","turn":{"id":"turn_cli","status":"completed","items":[]}});
+                    let mut params = json!({"threadId":message["params"]["threadId"],"turn":{"id":turn_id,"status":"completed","items":[]}});
                     if mode == "cli-interrupted" {
                         params["turn"]["status"] = json!("interrupted");
                     }

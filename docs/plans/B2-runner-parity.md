@@ -1,6 +1,6 @@
 # B2 — EPS runner parity and self-hosting
 
-Status: queued after owner-approved B1 merge (59df8fc, PR #4). Python remains operational for all B2 tasks and review fixes. No new batch or task numbering for review follow-up. B3 is not queued until cutover approval.
+Status: implementation and review follow-up published in PR #5; local compile/Clippy/test validation and owner cutover remain pending. B1 merged at 59df8fc. Python remains operational for all B2 tasks and review fixes. No new batch or task numbering for review follow-up. B3 is not queued until cutover approval.
 
 Authorities: AGENTS.md; ../decisions/README.md (D1–D12); ../decisions/B0-owner-review.md (R1–R7); ../product/roadmap.md; ../architecture/baseline.md; ../research/bootstrap-runner.md; B1-single-task-execution.md; actual task.py and Rust code. Use actual legacy schema, not assumptions.
 

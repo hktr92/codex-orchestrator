@@ -601,7 +601,9 @@ impl RepositoryState {
         &self,
         task_id: Option<&str>,
     ) -> Result<Vec<ExecutionSummary>, StateError> {
-        let mut statement = self.connection.prepare("SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1), NULL, NULL, NULL, NULL, NULL, CASE WHEN e.status='validated' THEN 'passed' WHEN e.status='validation_failed' THEN 'failed' END,NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at").map_err(StateError::Sql)?;
+        let sql="SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1), NULL, NULL, NULL, NULL, NULL, CASE WHEN e.status='validated' THEN 'passed' WHEN e.status='validation_failed' THEN 'failed' END,NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at";
+        let sql=self.abandonment_aware_sql(sql)?;
+        let mut statement=self.connection.prepare(&sql)?;
         let rows = statement.query_map([task_id], |r| {
             Ok(ExecutionSummary {
                 task_id: r.get(0)?,
@@ -665,6 +667,11 @@ impl RepositoryState {
             row.validation_time_ms = self.validation_duration_ms(&row.execution_id)?;
         }
         Ok(rows)
+    }
+
+    fn abandonment_aware_sql(&self,sql:&str)->Result<String,StateError>{
+        let exists:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='abandoned_executions')",[],|r|r.get(0))?;
+        Ok(if exists {sql.to_owned()}else{sql.replace("CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END","e.status")})
     }
 
     fn aggregate_usage(&self, execution_id:&str)->Result<UsageSnapshot,StateError>{
@@ -824,6 +831,10 @@ impl RepositoryState {
             "provider_turns",
             "validation_evidence",
             "validation_failures",
+            "validation_failure_history",
+            "historical_evidence",
+            "publication",
+            "abandoned_executions",
             "execution_events",
         ];
         if !TABLES.contains(&table) {
@@ -964,8 +975,9 @@ impl RepositoryState {
         &self,
         execution_id: &str,
     ) -> Result<Option<RecoveryContext>, StateError> {
+        let sql=self.abandonment_aware_sql("SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1")?;
         Ok(self.connection.query_row(
-            "SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1",
+            &sql,
             [execution_id],
             |row| Ok(RecoveryContext {
                 execution_id: row.get(0)?, status: row.get(1)?, project_root: row.get(2)?,

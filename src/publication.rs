@@ -52,8 +52,8 @@ pub(crate) async fn publish_locked(project:&Project,state:&RepositoryState,works
     mark(state,branch,head,"pending",None)?;
     let result:Result<String,String>=async {
         let remote=&project.config.remote;
-        let fetch=git(workspace,&["remote","get-url",remote]).await?;
-        let push=git(workspace,&["remote","get-url","--push",remote]).await?;
+        let fetch=git(workspace,&["remote","get-url","--all",remote]).await?;
+        let push=git(workspace,&["remote","get-url","--push","--all",remote]).await?;
         let repo=github_repo(&fetch)?;
         if github_repo(&push)?!=repo {return Err("fetch/push GitHub identities differ".into());}
         let reference=format!("refs/heads/{branch}");

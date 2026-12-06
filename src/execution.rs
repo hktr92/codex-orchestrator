@@ -1010,6 +1010,9 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
         }
     };
     let _ = adapter.shutdown().await;
+    if history.pointer("/thread/cwd").and_then(Value::as_str).map(Path::new).and_then(|path|path.canonicalize().ok()).as_ref()!=Some(&workspace_path){
+        return reject(&mut state,"provider thread cwd differs from recorded workspace".into());
+    }
     if history
         .pointer("/thread/status/type")
         .and_then(Value::as_str)
@@ -1027,12 +1030,12 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
         );
     };
     let Some(turn) = turns
-        .iter()
-        .find(|turn| turn.get("id").and_then(Value::as_str) == Some(provider_turn_id))
+        .last()
+        .filter(|turn| turn.get("id").and_then(Value::as_str) == Some(provider_turn_id))
     else {
         return reject(
             &mut state,
-            "recorded provider turn is absent from thread history; absence is not failure".into(),
+            "recorded provider turn is absent or not latest in thread history; absence is not failure".into(),
         );
     };
     let Some(status) = turn.get("status").and_then(Value::as_str) else {
@@ -1153,6 +1156,7 @@ pub async fn recover_attempt(root:&Path,execution_id:&str,codex_executable:PathB
     let history=adapter.read_thread(&ThreadId(old_thread.clone())).await;
     adapter.shutdown().await;
     let history=history.map_err(|e|e.to_string())?;
+    if history.pointer("/thread/cwd").and_then(Value::as_str).map(Path::new).and_then(|path|path.canonicalize().ok()).as_ref()!=Some(&path){return Err("provider thread cwd differs from recorded workspace".into());}
     let latest=history.pointer("/thread/turns").and_then(Value::as_array).and_then(|turns|turns.last()).ok_or("missing provider turn history")?;
     if history.pointer("/thread/status/type").and_then(Value::as_str)!=Some("idle") || latest["id"].as_str()!=Some(old_turn.as_str()) || latest["status"].as_str()!=Some(context.turn_status.as_str()){return Err("provider thread is not confirmed idle at the recorded terminal turn".into());}
     if let Some(reason)=abandon_reason{
@@ -1171,6 +1175,7 @@ pub async fn recover_attempt(root:&Path,execution_id:&str,codex_executable:PathB
     probe.shutdown_timeout=Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
     let (_,capabilities)=controls::check_compatibility(probe,version).await.map_err(|e|e.to_string())?;
     if !capabilities.models.iter().any(|m|(m.id==effective.model||m.model==effective.model)&&effort_supported(m,&effective.effort)){return Err("stored model or effort is unavailable".into());}
+    if crate::validation::candidate_digest(&path)?!=digest || git_text(&path,&["rev-parse","HEAD"])?!=context.initial_head{return Err("candidate changed during compatibility probe".into());}
     let instructions=read_workspace_instructions(&path)?;
     let prompt=format!("Continue the explicitly reviewed existing candidate. Preserve its changes; address remaining task requirements.\n\n{}",make_prompt(task,&instructions)?);
     let attempt_id=new_id("attempt");let session_id=new_id("session");let turn_record_id=new_id("provider-turn");

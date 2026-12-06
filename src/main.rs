@@ -26,6 +26,13 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().map(String::as_str)==Some("candidate"){
+        validate_flags(&args,&["--root","--execution"],&[])?;
+        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
+        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+        println!("{}",serde_json::to_string_pretty(&codex_orchestrator::validation::inspect_candidate(&root,&value("--execution").ok_or("missing execution")?)?)?);
+        return Ok(());
+    }
     if matches!(args.first().map(String::as_str),Some("resume"|"continue"|"abandon")) {
         validate_flags(&args,&["--root","--execution","--codex","--review-candidate-sha256","--reason"],&[])?;
         let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
@@ -102,7 +109,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .is_none_or(|arg| matches!(arg.as_str(), "help" | "--help"))
     {
         println!(
-            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] | tasks list|show|status|plan | sessions --task ID | reconcile --execution ID [--review-candidate-sha256 SHA256] | validate --execution ID --admit --scope PATH | agent doctor|models|probe [options]",
+            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] | tasks list|show|status|plan | sessions --task ID | reconcile --execution ID [--review-candidate-sha256 SHA256] | validate --execution ID --admit --scope PATH | candidate --execution ID | resume|continue|abandon --execution ID --review-candidate-sha256 SHA256 | validate-commit --execution ID --head SHA --admit | import-legacy --source PATH | revalidate-legacy --task ID --legacy-head SHA --owner NAME --admit | publish-only --task ID | report | logs | agent doctor|models|probe [options]",
             codex_orchestrator::VERSION
         );
         return Ok(());
@@ -440,6 +447,8 @@ fn print_run_report(report:codex_orchestrator::execution::RunReport)->Result<(),
     match report.outcome {
         codex_orchestrator::execution::AgentOutcome::CompletedUnvalidated => {
             println!("outcome: agent-completed/unvalidated");
+            println!("Inspect: candidate --execution {}",report.execution_id);
+            println!("Review git diff and untracked files; then validate --execution {} --admit --scope PATH (repeat --scope for each reviewed path)",report.execution_id);
         }
         codex_orchestrator::execution::AgentOutcome::Failed(message) => {
             return Err(Box::new(ExitSignal(2, format!("agent failed: {message}"))));
@@ -466,7 +475,7 @@ fn print_run_report(report:codex_orchestrator::execution::RunReport)->Result<(),
 async fn run_next(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     validate_flags(
         args,
-        &["--root", "--model", "--effort"],
+        &["--root", "--model", "--effort", "--codex"],
         &["--dry-run", "--interactive"],
     )?;
     let value = |name: &str| {
@@ -512,6 +521,9 @@ async fn run_next(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             vec!["run".to_owned()],
             vec!["--root".to_owned(), project.root.display().to_string()],
             vec!["--task".to_owned(), task_id],
+            value("--codex")
+                .map(|v| vec!["--codex".into(), v])
+                .unwrap_or_default(),
             value("--model")
                 .map(|v| vec!["--model".into(), v])
                 .unwrap_or_default(),
@@ -640,6 +652,19 @@ async fn run_reconcile(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 }
 
 async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    // Scope is intentionally repeatable; all other flags are unique.
+    let mut rest=vec!["validate".to_owned()];
+    let mut i=1;
+    while i<args.len(){
+        if args[i]=="--scope"{
+            if args.get(i+1).is_none_or(|v|v.starts_with("--")||v.trim().is_empty()){return Err("--scope requires a path".into());}
+            i+=2;
+        }else{
+            rest.push(args[i].clone());
+            i+=1;
+        }
+    }
+    validate_flags(&rest,&["--root","--execution"],&["--admit"])?;
     if !args.iter().any(|arg| arg == "--admit") {
         return Err("validate requires explicit --admit after reviewing the candidate diff".into());
     }

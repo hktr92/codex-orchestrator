@@ -726,6 +726,20 @@ fn safe_path(value: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+/// Read the Git-visible candidate without modifying state or workspace.
+pub fn inspect_candidate(root:&Path,execution_id:&str)->Result<serde_json::Value,String>{
+    let project=Project::load(root)?;
+    let state=RepositoryState::open_read_only(&project.root).map_err(|e|e.to_string())?.ok_or("no state")?;
+    let context=state.validation_context(execution_id).map_err(|e|e.to_string())?.ok_or("unknown execution")?;
+    if Path::new(&context.project_root)!=project.root{return Err("project ownership mismatch".into());}
+    let repo=GitRepository::discover(&context.workspace_path)?;
+    if repo.common_dir!=state.paths().common_dir || repo.root!=Path::new(&context.workspace_path) {return Err("workspace ownership mismatch".into());}
+    if git_text(&repo.root,&["branch","--show-current"])?!=context.branch{return Err("workspace branch changed".into());}
+    require_unstaged(&repo.root)?;
+    let policy:serde_json::Value=serde_json::from_str(&context.policy_snapshot).map_err(|e|e.to_string())?;
+    Ok(serde_json::json!({"execution_id":execution_id,"workspace_path":repo.root,"head":git_text(&repo.root,&["rev-parse","HEAD"])?,"status":context.status,"candidate_sha256":candidate_digest(&repo.root)?,"bound_candidate_sha256":policy["candidate_sha256"],"changed_paths":changed_paths(&repo.root)?}))
+}
+
 /// Recover only a clean exact host commit proven by a pre-commit durable intent.
 pub async fn retry_committed(root:&Path,execution_id:&str,expected_head:&str)->Result<ValidationOutcome,String>{
     let project=Project::load(root)?;
