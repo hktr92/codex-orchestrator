@@ -293,6 +293,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     {
         return Err("validation policy changed before runtime start".into());
     }
+    if project.config.workspace.strategy == "batch-worktree" {
+        crate::publication::publish_locked(&project,&lock_state,&workspace.path,&workspace.branch,&workspace.head).await?;
+    }
     let instructions = read_workspace_instructions(&workspace.path)?;
     let prompt = make_prompt(task, &instructions)?;
     let interactive = options.interactive

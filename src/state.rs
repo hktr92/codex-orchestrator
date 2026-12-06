@@ -757,6 +757,9 @@ impl RepositoryState {
                 params![record.execution_id, status, now_ms()?],
             )?;
         }
+        if record.exit_code == Some(0) {
+            tx.execute("INSERT INTO publication(branch,head,status) SELECT w.branch,?2,'pending' FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE e.id=?1 AND w.branch LIKE 'batch/%' ON CONFLICT(branch) DO UPDATE SET head=excluded.head,status='pending',detail=NULL",params![record.execution_id,record.code_head])?;
+        }
         tx.commit()?;
         Ok(())
     }

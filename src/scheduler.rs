@@ -187,6 +187,12 @@ impl EvidenceStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("read unresolved workspace execution row: {error}"))
     }
+    fn publication_pending(&self, branch: &str) -> Result<bool,String> {
+        let Some(connection)=&self.connection else {return Ok(false)};
+        let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='publication')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if !exists {return Ok(false);}
+        connection.query_row("SELECT EXISTS(SELECT 1 FROM publication WHERE branch=?1 AND status='pending')",[branch],|r|r.get(0)).map_err(|e|e.to_string())
+    }
     pub fn is_empty(&self) -> bool {
         self.connection.is_none()
     }
@@ -294,6 +300,13 @@ fn evaluate_task(
         result.blocked_reasons.push(format!(
             "intended workspace has unresolved execution status {status}"
         ));
+    }
+    if project.config.workspace.strategy == "batch-worktree" {
+        let branch = format!("batch/{}",task.metadata.id.split('-').next().unwrap_or_default().to_ascii_lowercase());
+        if store.publication_pending(&branch)? {
+            result.eligible=false;
+            result.blocked_reasons.push("batch publication pending; use publish-only".into());
+        }
     }
     let mut observed = BTreeSet::new();
     for row in store.evidence(&task.metadata.id)? {

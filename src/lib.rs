@@ -27,6 +27,7 @@ pub mod interaction;
 pub mod historical;
 pub mod preflight;
 pub mod project;
+pub mod publication;
 pub mod scheduler;
 pub mod state;
 pub mod validation;

@@ -26,6 +26,14 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().map(String::as_str) == Some("publish-only") {
+        validate_flags(&args,&["--root","--task"],&[])?;
+        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
+        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+        codex_orchestrator::publication::publish_task(&root,&value("--task").ok_or("missing task")?).await?;
+        println!("publication confirmed");
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("revalidate-legacy") {
         validate_flags(&args, &["--root","--task","--legacy-head","--owner"], &["--admit"])?;
         let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i+1)).cloned();
@@ -621,7 +629,7 @@ async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .map(|pair| pair[1].clone())
         .collect();
     match codex_orchestrator::validation::admit_validate_commit(
-        project_root,
+        &project_root,
         &request,
         codex_orchestrator::validation::Admission {
             admitted: true,
@@ -637,6 +645,12 @@ async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error
             println!("outcome: validated");
             println!("evidence_id: {evidence_id}");
             println!("commit_head: {commit_head}");
+            let project=codex_orchestrator::project::Project::load(&project_root)?;
+            if project.config.workspace.strategy=="batch-worktree" {
+                if let Err(error)=codex_orchestrator::publication::publish_task(&project_root,&request.task_id).await {
+                    return Err(Box::new(ExitSignal(6,format!("local validation preserved: {error}"))));
+                }
+            }
         }
     }
     Ok(())
