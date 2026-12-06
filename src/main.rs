@@ -26,6 +26,9 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().map(String::as_str) == Some("import-legacy") {
+        return run_legacy_import(&args);
+    }
     if args.first().map(String::as_str) == Some("run") {
         return run_task(&args).await;
     }
@@ -681,6 +684,51 @@ fn run_sessions_inspection(args: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+fn run_legacy_import(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    validate_flags(args, &["--root", "--source"], &[])?;
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let root = value("--root")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let source = PathBuf::from(
+        value("--source")
+            .ok_or("import-legacy requires --source PATH to task.py's usage.sqlite3")?,
+    );
+    let project = codex_orchestrator::project::Project::load(&root)?;
+    let _lock = codex_orchestrator::state::RepositoryState::lock_repository(&project.root)?;
+    if !source.is_file() {
+        return Err(format!(
+            "legacy source database is absent: {}; no data imported",
+            source.display()
+        )
+        .into());
+    }
+    let mut state = codex_orchestrator::state::RepositoryState::open(&project.root)?;
+    let summary = state.import_legacy(&source)?;
+    println!(
+        "legacy import {}: runs={} turns={} verified={} orphan_turns={} source={} source_sha256={} row_digest={} imported_at_ms={}",
+        if summary.already_imported {
+            "already present"
+        } else {
+            "complete"
+        },
+        summary.runs,
+        summary.turns,
+        summary.verified,
+        summary.orphan_turns,
+        summary.source_identity,
+        summary.source_sha256,
+        summary.row_digest,
+        summary.imported_at
+    );
+    Ok(())
+}
+
 fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     validate_flags(args, &["--root", "--task", "--format"], &[])?;
     let value = |name: &str| {
@@ -709,8 +757,14 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let rows = state.execution_summaries(value("--task").as_deref())?;
+    let legacy = state.legacy_imports()?;
     match format.as_str() {
-        "json" => println!("{}", serde_json::to_string_pretty(&rows)?),
+        "json" => println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"native_executions": rows, "legacy_imports": legacy})
+            )?
+        ),
         "csv" => {
             println!(
                 "task_id,execution_id,status,created_at,updated_at,wall_time_ms,validation_time_ms,attempt_id,runtime_session_id,provider_session_id,provider_turn_id,input_tokens,cached_input_tokens,uncached_input_tokens,cache_hit_percent,output_tokens,reasoning_tokens,total_tokens,usage_completeness,validation_status,human_acceptance,provenance"
@@ -750,6 +804,24 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .join(",")
                 );
             }
+            for entry in legacy {
+                let mut values = vec![serde_json::Value::Null; 22];
+                values[2] = "historical-import-summary".into();
+                values[18] = format!(
+                    "runs={} turns={} verified={} orphan_turns={}",
+                    entry.runs, entry.turns, entry.verified, entry.orphan_turns
+                )
+                .into();
+                values[21] = format!(
+                    "legacy source {}; imported rows are separate historical records",
+                    entry.source_identity
+                )
+                .into();
+                println!(
+                    "{}",
+                    values.iter().map(csv_cell).collect::<Vec<_>>().join(",")
+                );
+            }
         }
         _ => {
             for row in rows {
@@ -770,6 +842,18 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     row.usage_completeness,
                     row.human_acceptance,
                     row.provenance
+                );
+            }
+            for entry in legacy {
+                println!(
+                    "legacy-history source={} runs={} turns={} verified={} orphan_turns={} imported_at_ms={} digest={} (historical only; excluded from native evidence and usage totals)",
+                    entry.source_identity,
+                    entry.runs,
+                    entry.turns,
+                    entry.verified,
+                    entry.orphan_turns,
+                    entry.imported_at,
+                    entry.row_digest
                 );
             }
         }

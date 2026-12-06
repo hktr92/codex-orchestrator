@@ -1,6 +1,7 @@
 //! Repository-scoped durable execution records and Python-compatible exclusion.
 
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -9,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub const MAX_LOG_EVENTS: i64 = 1000;
 pub const MAX_LOG_DETAIL_BYTES: usize = 2048;
@@ -326,6 +327,44 @@ impl RepositoryState {
 
     pub fn paths(&self) -> &RepositoryPaths {
         &self.paths
+    }
+
+    /// Import the legacy task.py database without ever opening it for writing.
+    pub fn import_legacy(&mut self, source: &Path) -> Result<LegacyImportSummary, StateError> {
+        import_legacy_rows(&mut self.connection, source)
+    }
+
+    pub fn legacy_imports(&self) -> Result<Vec<LegacyImportSummary>, StateError> {
+        let exists: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_imports')", [], |row| row.get(0))?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare("SELECT source_identity, source_sha256, row_digest, runs_count, turns_count, verified_count, orphan_turns, imported_at, rows_json FROM legacy_imports ORDER BY imported_at")?;
+        let rows = statement.query_map([], |row| {
+            let raw: String = row.get(8)?;
+            Ok((
+                LegacyImportSummary {
+                    source_identity: row.get(0)?,
+                    source_sha256: row.get(1)?,
+                    row_digest: row.get(2)?,
+                    runs: row.get(3)?,
+                    turns: row.get(4)?,
+                    verified: row.get(5)?,
+                    orphan_turns: row.get(6)?,
+                    imported_at: row.get(7)?,
+                    already_imported: true,
+                    rows: serde_json::Value::Null,
+                },
+                raw,
+            ))
+        })?;
+        rows.map(|row| {
+            let (mut summary, raw) = row?;
+            summary.rows =
+                serde_json::from_str(&raw).map_err(|error| StateError::Git(error.to_string()))?;
+            Ok(summary)
+        })
+        .collect()
     }
 
     /// Acquire exactly the lock file and flock mode used by task.py. The file is never removed.
@@ -1007,6 +1046,175 @@ impl RepositoryState {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LegacyImportSummary {
+    pub source_identity: String,
+    pub source_sha256: String,
+    pub row_digest: String,
+    pub runs: i64,
+    pub turns: i64,
+    pub verified: i64,
+    pub orphan_turns: i64,
+    pub imported_at: i64,
+    pub already_imported: bool,
+    pub rows: serde_json::Value,
+}
+
+fn import_legacy_rows(
+    destination: &mut Connection,
+    source: &Path,
+) -> Result<LegacyImportSummary, StateError> {
+    use rusqlite::{OpenFlags, types::ValueRef};
+    let source = source.canonicalize()?;
+    let bytes = fs::read(&source)?;
+    let source_sha256 = format!("{:x}", Sha256::digest(bytes));
+    let source_identity = source.to_string_lossy().into_owned();
+    let legacy = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let required = [
+        (
+            "runs",
+            [
+                "id",
+                "task",
+                "worktree",
+                "branch",
+                "model",
+                "effort",
+                "mode",
+                "started",
+                "ended",
+                "session",
+                "result",
+                "exit_code",
+                "validation_seconds",
+                "head",
+                "pr",
+            ]
+            .as_slice(),
+        ),
+        (
+            "turns",
+            [
+                "run_id",
+                "ordinal",
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            ]
+            .as_slice(),
+        ),
+        (
+            "verified",
+            ["task", "head", "worktree", "verified_at"].as_slice(),
+        ),
+    ];
+    for (table, required_columns) in required {
+        let mut statement = legacy.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let expected: std::collections::BTreeSet<&str> = required_columns.iter().copied().collect();
+        if names
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            != expected
+        {
+            return Err(StateError::Git(format!(
+                "legacy database schema mismatch in {table}; columns differ from the supported task.py schema"
+            )));
+        }
+    }
+    fn read_table(
+        connection: &Connection,
+        table: &str,
+    ) -> Result<Vec<serde_json::Value>, StateError> {
+        let mut statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
+        let names: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut value = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                let json = match row.get_ref(index)? {
+                    ValueRef::Null => serde_json::Value::Null,
+                    ValueRef::Integer(v) => v.into(),
+                    ValueRef::Real(v) => serde_json::Number::from_f64(v)
+                        .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                    ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned().into(),
+                    ValueRef::Blob(v) => serde_json::Value::Array(
+                        v.iter()
+                            .map(|byte| serde_json::Value::from(*byte))
+                            .collect(),
+                    ),
+                };
+                value.insert(name.clone(), json);
+            }
+            result.push(serde_json::Value::Object(value));
+        }
+        Ok(result)
+    }
+    let runs = read_table(&legacy, "runs")?;
+    let turns = read_table(&legacy, "turns")?;
+    let verified = read_table(&legacy, "verified")?;
+    let run_ids: std::collections::BTreeSet<i64> = runs
+        .iter()
+        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_i64))
+        .collect();
+    let orphan_turns = turns
+        .iter()
+        .filter(|row| {
+            row.get("run_id")
+                .and_then(serde_json::Value::as_i64)
+                .is_none_or(|id| !run_ids.contains(&id))
+        })
+        .count() as i64;
+    let rows = serde_json::json!({"runs": runs, "turns": turns, "verified": verified});
+    let rows_json =
+        serde_json::to_string(&rows).map_err(|error| StateError::Git(error.to_string()))?;
+    let row_digest = format!("{:x}", Sha256::digest(rows_json.as_bytes()));
+    let tx = destination.transaction()?;
+    if let Some((existing_hash, existing_digest)) = tx
+        .query_row(
+            "SELECT source_sha256, row_digest FROM legacy_imports WHERE source_identity=?1",
+            [&source_identity],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        if existing_hash != source_sha256 || existing_digest != row_digest {
+            return Err(StateError::Git(
+                "legacy source changed after import; refusing conflicting re-import".into(),
+            ));
+        }
+        let mut summary = tx.query_row("SELECT source_identity, source_sha256, row_digest, runs_count, turns_count, verified_count, orphan_turns, imported_at FROM legacy_imports WHERE source_identity=?1", [&source_identity], |row| Ok(LegacyImportSummary { source_identity: row.get(0)?, source_sha256: row.get(1)?, row_digest: row.get(2)?, runs: row.get(3)?, turns: row.get(4)?, verified: row.get(5)?, orphan_turns: row.get(6)?, imported_at: row.get(7)?, already_imported: true, rows: rows.clone() }))?;
+        summary.already_imported = true;
+        tx.commit()?;
+        return Ok(summary);
+    }
+    let imported_at = now_ms()?;
+    let summary = LegacyImportSummary {
+        source_identity: source_identity.clone(),
+        source_sha256: source_sha256.clone(),
+        row_digest: row_digest.clone(),
+        runs: runs.len() as i64,
+        turns: turns.len() as i64,
+        verified: verified.len() as i64,
+        orphan_turns,
+        imported_at,
+        already_imported: false,
+        rows,
+    };
+    tx.execute("INSERT INTO legacy_imports(source_identity,source_sha256,row_digest,rows_json,runs_count,turns_count,verified_count,orphan_turns,imported_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![source_identity, source_sha256, row_digest, rows_json, summary.runs, summary.turns, summary.verified, orphan_turns, imported_at])?;
+    tx.commit()?;
+    Ok(summary)
+}
+
 fn transition<T: Copy>(
     entity: &'static str,
     current: Option<String>,
@@ -1125,6 +1333,12 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         let tx = connection.transaction()?;
         tx.execute_batch("ALTER TABLE execution_events ADD COLUMN attempt_id TEXT; ALTER TABLE execution_events ADD COLUMN runtime_session_id TEXT; ALTER TABLE execution_events ADD COLUMN provider_session_id TEXT; ALTER TABLE execution_events ADD COLUMN provider_turn_id TEXT;")?;
         tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("CREATE TABLE legacy_imports(source_identity TEXT PRIMARY KEY,source_sha256 TEXT NOT NULL,row_digest TEXT NOT NULL,rows_json TEXT NOT NULL,runs_count INTEGER NOT NULL,turns_count INTEGER NOT NULL,verified_count INTEGER NOT NULL,orphan_turns INTEGER NOT NULL,imported_at INTEGER NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
     Ok(())
