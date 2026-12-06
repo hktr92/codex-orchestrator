@@ -80,7 +80,10 @@ pub(crate) async fn run_command(
 }
 
 pub(crate) async fn run_command_env(
-    argv: &[String], cwd: &Path, command_timeout: Duration, env: &[(&str,&str)],
+    argv: &[String],
+    cwd: &Path,
+    command_timeout: Duration,
+    env: &[(&str, &str)],
 ) -> PreflightCommandResult {
     let started = Instant::now();
     if argv.is_empty() {

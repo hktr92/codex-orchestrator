@@ -118,34 +118,64 @@ impl EvidenceStore {
             repository,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
-        let dir=PathBuf::from(common).join("orchestrator-task-state");
+        let dir = PathBuf::from(common).join("orchestrator-task-state");
         let db = dir.join("runtime.sqlite3");
-        let legacy=dir.join("usage.sqlite3");
-        let mut legacy_pending=legacy.is_file();
-        let mut legacy_tasks=BTreeSet::new();
+        let legacy = dir.join("usage.sqlite3");
+        let mut legacy_pending = legacy.is_file();
+        let mut legacy_tasks = BTreeSet::new();
         if !db.exists() {
-            return Ok(Self { connection: None,legacy_pending,legacy_tasks });
+            return Ok(Self {
+                connection: None,
+                legacy_pending,
+                legacy_tasks,
+            });
         }
         let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| format!("open runner state read-only: {error}"))?;
         let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_imports')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
         if exists {
-            let mut statement=connection.prepare("SELECT source_identity,source_sha256,rows_json FROM legacy_imports").map_err(|e|e.to_string())?;
-            let rows=statement.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(|e|e.to_string())?;
+            let mut statement = connection
+                .prepare("SELECT source_identity,source_sha256,rows_json FROM legacy_imports")
+                .map_err(|e| e.to_string())?;
+            let rows = statement
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
             for row in rows {
-                let (source,sha,raw)=row.map_err(|e|e.to_string())?;
-                if legacy.is_file() && legacy.canonicalize().map_err(|e|e.to_string())?.to_string_lossy()==source {
+                let (source, sha, raw) = row.map_err(|e| e.to_string())?;
+                if legacy.is_file()
+                    && legacy
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?
+                        .to_string_lossy()
+                        == source
+                {
                     use sha2::Digest;
-                    let actual=format!("{:x}",sha2::Sha256::digest(std::fs::read(&legacy).map_err(|e|e.to_string())?));
-                    legacy_pending=actual!=sha;
+                    let actual = format!(
+                        "{:x}",
+                        sha2::Sha256::digest(std::fs::read(&legacy).map_err(|e| e.to_string())?)
+                    );
+                    legacy_pending = actual != sha;
                 }
-                let value:serde_json::Value=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
-                for row in value["verified"].as_array().into_iter().flatten(){
-                    if let Some(task)=row["task"].as_str(){legacy_tasks.insert(task.to_owned());}
+                let value: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                for row in value["verified"].as_array().into_iter().flatten() {
+                    if let Some(task) = row["task"].as_str() {
+                        legacy_tasks.insert(task.to_owned());
+                    }
                 }
             }
         }
-        Ok(Self { connection: Some(connection),legacy_pending,legacy_tasks })
+        Ok(Self {
+            connection: Some(connection),
+            legacy_pending,
+            legacy_tasks,
+        })
     }
     fn evidence(&self, id: &str) -> Result<Vec<EvidenceRow>, String> {
         let Some(connection) = &self.connection else {
@@ -164,7 +194,8 @@ impl EvidenceStore {
                 })
             })
             .map_err(|error| format!("query validation evidence: {error}"))?;
-        let mut result = rows.collect::<Result<Vec<_>, _>>()
+        let mut result = rows
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("read validation evidence row: {error}"))?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_evidence')",
@@ -174,11 +205,22 @@ impl EvidenceStore {
             let mut statement = connection.prepare(
                 "SELECT code_head,policy_revision,evidence FROM historical_evidence WHERE task_id=?1"
             ).map_err(|error| error.to_string())?;
-            let historical = statement.query_map([id], |row| Ok(EvidenceRow {
-                status: "validated".into(), code_head: row.get(0)?,
-                policy_revision: row.get(1)?, exit_code: Some(0), evidence: row.get(2)?,
-            })).map_err(|error| error.to_string())?;
-            result.extend(historical.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?);
+            let historical = statement
+                .query_map([id], |row| {
+                    Ok(EvidenceRow {
+                        status: "validated".into(),
+                        code_head: row.get(0)?,
+                        policy_revision: row.get(1)?,
+                        exit_code: Some(0),
+                        evidence: row.get(2)?,
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+            result.extend(
+                historical
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| error.to_string())?,
+            );
         }
         Ok(result)
     }
@@ -186,10 +228,21 @@ impl EvidenceStore {
         let Some(connection) = &self.connection else {
             return Ok(Vec::new());
         };
-        let version:i64=connection.pragma_query_value(None,"user_version",|r|r.get(0)).map_err(|e|e.to_string())?;
-        let sql="SELECT DISTINCT e.status FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) ORDER BY e.status";
-        let sql=if version<8 {sql.replace(" AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id)","")}else{sql.to_owned()};
-        let mut statement=connection.prepare(&sql).map_err(|error|format!("read unresolved executions: {error}"))?;
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let sql = "SELECT DISTINCT e.status FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) ORDER BY e.status";
+        let sql = if version < 8 {
+            sql.replace(
+                " AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id)",
+                "",
+            )
+        } else {
+            sql.to_owned()
+        };
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|error| format!("read unresolved executions: {error}"))?;
         let rows = statement
             .query_map([id], |row| row.get::<_, String>(0))
             .map_err(|error| format!("query unresolved executions: {error}"))?;
@@ -200,10 +253,21 @@ impl EvidenceStore {
         let Some(connection) = &self.connection else {
             return Ok(Vec::new());
         };
-        let version:i64=connection.pragma_query_value(None,"user_version",|r|r.get(0)).map_err(|e|e.to_string())?;
-        let sql="SELECT DISTINCT e.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE w.path=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) ORDER BY e.status";
-        let sql=if version<8 {sql.replace(" AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id)","")}else{sql.to_owned()};
-        let mut statement=connection.prepare(&sql).map_err(|error|format!("read unresolved workspace executions: {error}"))?;
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let sql = "SELECT DISTINCT e.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE w.path=?1 AND e.status IN ('running','unknown','interrupted','agent_succeeded','validation_failed','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) ORDER BY e.status";
+        let sql = if version < 8 {
+            sql.replace(
+                " AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id)",
+                "",
+            )
+        } else {
+            sql.to_owned()
+        };
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|error| format!("read unresolved workspace executions: {error}"))?;
         let rows = statement
             .query_map([path.to_string_lossy().as_ref()], |row| {
                 row.get::<_, String>(0)
@@ -212,11 +276,21 @@ impl EvidenceStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("read unresolved workspace execution row: {error}"))
     }
-    fn publication_pending(&self, branch: &str) -> Result<bool,String> {
-        let Some(connection)=&self.connection else {return Ok(false)};
+    fn publication_pending(&self, branch: &str) -> Result<bool, String> {
+        let Some(connection) = &self.connection else {
+            return Ok(false);
+        };
         let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='publication')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if !exists {return Ok(false);}
-        connection.query_row("SELECT EXISTS(SELECT 1 FROM publication WHERE branch=?1 AND status='pending')",[branch],|r|r.get(0)).map_err(|e|e.to_string())
+        if !exists {
+            return Ok(false);
+        }
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication WHERE branch=?1 AND status='pending')",
+                [branch],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
     pub fn is_empty(&self) -> bool {
         self.connection.is_none()
@@ -247,10 +321,11 @@ pub fn plan(
         .collect::<Vec<_>>();
     let all_done = readiness.values().all(|r| {
         r.validated
-            && !r
-                .blocked_reasons
-                .iter()
-                .any(|reason| reason.contains("unresolved execution status") || reason.contains("publication pending") || reason.contains("legacy state not imported"))
+            && !r.blocked_reasons.iter().any(|reason| {
+                reason.contains("unresolved execution status")
+                    || reason.contains("publication pending")
+                    || reason.contains("legacy state not imported")
+            })
     });
     let next = eligible_ids.first().cloned();
     Ok(TaskPlan {
@@ -327,10 +402,20 @@ fn evaluate_task(
         ));
     }
     if project.config.workspace.strategy == "batch-worktree" {
-        let branch = format!("batch/{}",task.metadata.id.split('-').next().unwrap_or_default().to_ascii_lowercase());
+        let branch = format!(
+            "batch/{}",
+            task.metadata
+                .id
+                .split('-')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        );
         if store.publication_pending(&branch)? {
-            result.eligible=false;
-            result.blocked_reasons.push("batch publication pending; use publish-only".into());
+            result.eligible = false;
+            result
+                .blocked_reasons
+                .push("batch publication pending; use publish-only".into());
         }
     }
     let mut observed = BTreeSet::new();
@@ -377,19 +462,27 @@ fn evaluate_task(
     // A retired merged batch may point to an older commit than the integrated
     // base on which the owner revalidated its historical result.
     let base_ref = format!("refs/heads/{}", project.config.base_branch);
-    if !result.validated && target_branch.is_none() && project.config.workspace.strategy == "batch-worktree" {
+    if !result.validated
+        && target_branch.is_none()
+        && project.config.workspace.strategy == "batch-worktree"
+    {
         let base = resolve_ref(repository, &base_ref)?;
         if is_ancestor(repository, &target, &base)? {
             result.validated = has_valid_evidence(project, task, repository, &base, store, false)?;
         }
     }
     if store.legacy_pending {
-        result.eligible=false;
-        result.blocked_reasons.push("legacy state not imported or changed since import; reconcile before Rust execution".into());
+        result.eligible = false;
+        result.blocked_reasons.push(
+            "legacy state not imported or changed since import; reconcile before Rust execution"
+                .into(),
+        );
     }
     if !result.validated && store.legacy_tasks.contains(&task.metadata.id) {
-        result.eligible=false;
-        result.blocked_reasons.push("historical verified row requires explicit revalidate-legacy".into());
+        result.eligible = false;
+        result
+            .blocked_reasons
+            .push("historical verified row requires explicit revalidate-legacy".into());
     }
     if result.validated {
         result.eligible = false;

@@ -518,8 +518,10 @@ impl CodexAdapter {
                 .to_owned(),
         );
         if self.terminal_turns.contains(&id) {
-            self.uncertain=true;
-            return Err(AdapterError::UnknownOutcome("turn/start returned an already terminal turn identity".into()));
+            self.uncertain = true;
+            return Err(AdapterError::UnknownOutcome(
+                "turn/start returned an already terminal turn identity".into(),
+            ));
         }
         self.active_turn = Some(id.clone());
         self.input_blocked = false;

@@ -3,48 +3,107 @@ use crate::{project::Project, state::RepositoryState, validation::policy_digest}
 use std::{path::Path, process::Command, time::Duration};
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| e.to_string())?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr)));
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
     Ok(output.stdout)
 }
 fn text(root: &Path, args: &[&str]) -> Result<String, String> {
-    Ok(String::from_utf8(git(root,args)?).map_err(|e| e.to_string())?.trim().to_owned())
+    Ok(String::from_utf8(git(root, args)?)
+        .map_err(|e| e.to_string())?
+        .trim()
+        .to_owned())
 }
 fn sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub async fn revalidate(root: &Path, task_id: &str, legacy_head: &str, owner: &str) -> Result<String,String> {
+pub async fn revalidate(
+    root: &Path,
+    task_id: &str,
+    legacy_head: &str,
+    owner: &str,
+) -> Result<String, String> {
     if !sha(legacy_head) || owner.trim().is_empty() {
         return Err("require exact legacy commit and nonempty owner attribution".into());
     }
     let project = Project::load(root)?;
     let _lock = RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?;
     let state = RepositoryState::open(&project.root).map_err(|e| e.to_string())?;
-    let task = project.tasks.iter().find(|t| t.metadata.id == task_id).ok_or("unknown task")?;
+    let task = project
+        .tasks
+        .iter()
+        .find(|t| t.metadata.id == task_id)
+        .ok_or("unknown task")?;
     let imports = state.legacy_imports().map_err(|e| e.to_string())?;
-    let source = imports.iter().find(|entry| entry.rows["verified"].as_array().is_some_and(|rows| rows.iter().any(|r| r["task"].as_str()==Some(task_id) && r["head"].as_str()==Some(legacy_head)))).ok_or("no matching imported verified row")?;
-    let row = source.rows["verified"].as_array().and_then(|rows| rows.iter().find(|r| r["task"].as_str()==Some(task_id) && r["head"].as_str()==Some(legacy_head))).ok_or("missing source row")?;
-    let base_ref = format!("refs/heads/{}",project.config.base_branch);
-    let head = text(&project.root,&["rev-parse","--verify",&base_ref])?;
-    if text(&project.root,&["rev-parse","HEAD"])? != head || text(&project.root,&["branch","--show-current"])? != project.config.base_branch || !git(&project.root,&["status","--porcelain=v1","-z","--untracked-files=all"])?.is_empty() {
+    let source = imports
+        .iter()
+        .find(|entry| {
+            entry.rows["verified"].as_array().is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r["task"].as_str() == Some(task_id) && r["head"].as_str() == Some(legacy_head)
+                })
+            })
+        })
+        .ok_or("no matching imported verified row")?;
+    let row = source.rows["verified"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|r| {
+                r["task"].as_str() == Some(task_id) && r["head"].as_str() == Some(legacy_head)
+            })
+        })
+        .ok_or("missing source row")?;
+    let base_ref = format!("refs/heads/{}", project.config.base_branch);
+    let head = text(&project.root, &["rev-parse", "--verify", &base_ref])?;
+    if text(&project.root, &["rev-parse", "HEAD"])? != head
+        || text(&project.root, &["branch", "--show-current"])? != project.config.base_branch
+        || !git(
+            &project.root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?
+        .is_empty()
+    {
         return Err("revalidate from clean configured base checkout".into());
     }
-    git(&project.root,&["merge-base","--is-ancestor",legacy_head,&head])?;
-    let relative = task.path.strip_prefix(&project.root).map_err(|e|e.to_string())?.to_str().ok_or("non-UTF8 spec path")?;
-    if git(&project.root,&["show",&format!("{legacy_head}:{relative}")])? != task.bytes {
+    git(
+        &project.root,
+        &["merge-base", "--is-ancestor", legacy_head, &head],
+    )?;
+    let relative = task
+        .path
+        .strip_prefix(&project.root)
+        .map_err(|e| e.to_string())?
+        .to_str()
+        .ok_or("non-UTF8 spec path")?;
+    if git(
+        &project.root,
+        &["show", &format!("{legacy_head}:{relative}")],
+    )? != task.bytes
+    {
         return Err("historical task spec differs; cannot revalidate automatically".into());
     }
-    let effective = project.effective(task,None,None)?;
+    let effective = project.effective(task, None, None)?;
     let seconds = project.config.runtime.command_timeout_seconds;
-    let digest = policy_digest(&project.root,&effective.validation,seconds)?;
+    let digest = policy_digest(&project.root, &effective.validation, seconds)?;
     // Unique private worktree; removal is non-forced and only attempted if clean.
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
-    let path = std::env::temp_dir().join(format!("orch-revalidate-{}-{stamp}",std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("orch-revalidate-{}-{stamp}", std::process::id()));
     let name = path.to_str().ok_or("non-UTF8 temp path")?;
-    git(&project.root,&["worktree","add","--detach",name,&head])?;
+    git(&project.root, &["worktree", "add", "--detach", name, &head])?;
     let result = async {
         if std::fs::read(path.join(relative)).map_err(|e|e.to_string())? != task.bytes ||
             policy_digest(&path,&effective.validation,seconds)? != digest {
@@ -68,8 +127,13 @@ pub async fn revalidate(root: &Path, task_id: &str, legacy_head: &str, owner: &s
         state.connection().execute("INSERT OR IGNORE INTO historical_evidence(task_id,code_head,policy_revision,evidence) VALUES (?1,?2,?3,?4)",rusqlite::params![task_id,head,digest,evidence.to_string()]).map_err(|e|e.to_string())?;
         Ok(head)
     }.await;
-    if git(&path,&["status","--porcelain=v1","-z","--untracked-files=all"]).is_ok_and(|s|s.is_empty()) {
-        if let Err(error) = git(&project.root,&["worktree","remove",name]) {
+    if git(
+        &path,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )
+    .is_ok_and(|s| s.is_empty())
+    {
+        if let Err(error) = git(&project.root, &["worktree", "remove", name]) {
             eprintln!("historical validation worktree retained at {name}: {error}");
         }
     } else {

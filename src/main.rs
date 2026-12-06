@@ -26,54 +26,154 @@ async fn main() {
 }
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    if args.first().map(String::as_str)==Some("candidate"){
-        validate_flags(&args,&["--root","--execution"],&[])?;
-        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
-        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-        println!("{}",serde_json::to_string_pretty(&codex_orchestrator::validation::inspect_candidate(&root,&value("--execution").ok_or("missing execution")?)?)?);
+    if args.first().map(String::as_str) == Some("candidate") {
+        validate_flags(&args, &["--root", "--execution"], &[])?;
+        let value = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        let root = value("--root")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&codex_orchestrator::validation::inspect_candidate(
+                &root,
+                &value("--execution").ok_or("missing execution")?
+            )?)?
+        );
         return Ok(());
     }
-    if matches!(args.first().map(String::as_str),Some("resume"|"continue"|"abandon")) {
-        validate_flags(&args,&["--root","--execution","--codex","--review-candidate-sha256","--reason"],&[])?;
-        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
-        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-        let reason=value("--reason");
-        if (args[0]=="abandon")!=reason.is_some(){return Err("--reason required only for abandon".into());}
-        let result=codex_orchestrator::execution::recover_attempt(&root,&value("--execution").ok_or("missing execution")?,value("--codex").map(PathBuf::from).unwrap_or_else(||"codex".into()),&value("--review-candidate-sha256").ok_or("explicit reviewed fingerprint required")?,args[0]=="resume",reason.as_deref()).await?;
-        if let Some(report)=result{return print_run_report(report);}
+    if matches!(
+        args.first().map(String::as_str),
+        Some("resume" | "continue" | "abandon")
+    ) {
+        validate_flags(
+            &args,
+            &[
+                "--root",
+                "--execution",
+                "--codex",
+                "--review-candidate-sha256",
+                "--reason",
+            ],
+            &[],
+        )?;
+        let value = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        let root = value("--root")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let reason = value("--reason");
+        if (args[0] == "abandon") != reason.is_some() {
+            return Err("--reason required only for abandon".into());
+        }
+        let result = codex_orchestrator::execution::recover_attempt(
+            &root,
+            &value("--execution").ok_or("missing execution")?,
+            value("--codex")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "codex".into()),
+            &value("--review-candidate-sha256").ok_or("explicit reviewed fingerprint required")?,
+            args[0] == "resume",
+            reason.as_deref(),
+        )
+        .await?;
+        if let Some(report) = result {
+            return print_run_report(report);
+        }
         println!("execution abandoned; local changes retained");
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("validate-commit") {
-        validate_flags(&args,&["--root","--execution","--head"],&["--admit"])?;
-        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
-        if !args.iter().any(|a|a=="--admit"){return Err("explicit --admit required".into());}
-        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-        let id=value("--execution").ok_or("missing execution")?;
-        let result=codex_orchestrator::validation::retry_committed(&root,&id,&value("--head").ok_or("missing exact head")?).await?;
+        validate_flags(&args, &["--root", "--execution", "--head"], &["--admit"])?;
+        let value = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        if !args.iter().any(|a| a == "--admit") {
+            return Err("explicit --admit required".into());
+        }
+        let root = value("--root")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let id = value("--execution").ok_or("missing execution")?;
+        let result = codex_orchestrator::validation::retry_committed(
+            &root,
+            &id,
+            &value("--head").ok_or("missing exact head")?,
+        )
+        .await?;
         println!("{result:?}");
-        let project=codex_orchestrator::project::Project::load(&root)?;
-        if project.config.workspace.strategy=="batch-worktree"{
-            let state=codex_orchestrator::state::RepositoryState::open_read_only(&root)?.ok_or("missing state")?;
-            let task=state.validation_context(&id)?.ok_or("missing execution")?.task_id;
-            if let Err(error)=codex_orchestrator::publication::publish_task(&root,&task).await{return Err(Box::new(ExitSignal(6,format!("local validation preserved: {error}"))));}
+        let project = codex_orchestrator::project::Project::load(&root)?;
+        if project.config.workspace.strategy == "batch-worktree" {
+            let state = codex_orchestrator::state::RepositoryState::open_read_only(&root)?
+                .ok_or("missing state")?;
+            let task = state
+                .validation_context(&id)?
+                .ok_or("missing execution")?
+                .task_id;
+            if let Err(error) = codex_orchestrator::publication::publish_task(&root, &task).await {
+                return Err(Box::new(ExitSignal(
+                    6,
+                    format!("local validation preserved: {error}"),
+                )));
+            }
         }
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("publish-only") {
-        validate_flags(&args,&["--root","--task"],&[])?;
-        let value=|name:&str|args.iter().position(|a|a==name).and_then(|i|args.get(i+1)).cloned();
-        let root=value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-        codex_orchestrator::publication::publish_task(&root,&value("--task").ok_or("missing task")?).await?;
+        validate_flags(&args, &["--root", "--task"], &[])?;
+        let value = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        let root = value("--root")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        codex_orchestrator::publication::publish_task(
+            &root,
+            &value("--task").ok_or("missing task")?,
+        )
+        .await?;
         println!("publication confirmed");
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("revalidate-legacy") {
-        validate_flags(&args, &["--root","--task","--legacy-head","--owner"], &["--admit"])?;
-        let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i+1)).cloned();
-        if !args.iter().any(|a| a == "--admit") { return Err("explicit --admit required".into()); }
-        let root = value("--root").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-        let head = codex_orchestrator::historical::revalidate(&root,&value("--task").ok_or("missing task")?,&value("--legacy-head").ok_or("missing legacy head")?,&value("--owner").ok_or("missing owner")?).await?;
+        validate_flags(
+            &args,
+            &["--root", "--task", "--legacy-head", "--owner"],
+            &["--admit"],
+        )?;
+        let value = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        if !args.iter().any(|a| a == "--admit") {
+            return Err("explicit --admit required".into());
+        }
+        let root = value("--root")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let head = codex_orchestrator::historical::revalidate(
+            &root,
+            &value("--task").ok_or("missing task")?,
+            &value("--legacy-head").ok_or("missing legacy head")?,
+            &value("--owner").ok_or("missing owner")?,
+        )
+        .await?;
         println!("historical revalidation passed: {head}");
         return Ok(());
     }
@@ -422,7 +522,9 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     print_run_report(report)
 }
 
-fn print_run_report(report:codex_orchestrator::execution::RunReport)->Result<(),Box<dyn std::error::Error>>{
+fn print_run_report(
+    report: codex_orchestrator::execution::RunReport,
+) -> Result<(), Box<dyn std::error::Error>> {
     println!("task_id: {}", report.task_id);
     println!("execution_id: {}", report.execution_id);
     println!("workspace_id: {}", report.workspace_id);
@@ -447,8 +549,11 @@ fn print_run_report(report:codex_orchestrator::execution::RunReport)->Result<(),
     match report.outcome {
         codex_orchestrator::execution::AgentOutcome::CompletedUnvalidated => {
             println!("outcome: agent-completed/unvalidated");
-            println!("Inspect: candidate --execution {}",report.execution_id);
-            println!("Review git diff and untracked files; then validate --execution {} --admit --scope PATH (repeat --scope for each reviewed path)",report.execution_id);
+            println!("Inspect: candidate --execution {}", report.execution_id);
+            println!(
+                "Review git diff and untracked files; then validate --execution {} --admit --scope PATH (repeat --scope for each reviewed path)",
+                report.execution_id
+            );
         }
         codex_orchestrator::execution::AgentOutcome::Failed(message) => {
             return Err(Box::new(ExitSignal(2, format!("agent failed: {message}"))));
@@ -653,18 +758,23 @@ async fn run_reconcile(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 
 async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Scope is intentionally repeatable; all other flags are unique.
-    let mut rest=vec!["validate".to_owned()];
-    let mut i=1;
-    while i<args.len(){
-        if args[i]=="--scope"{
-            if args.get(i+1).is_none_or(|v|v.starts_with("--")||v.trim().is_empty()){return Err("--scope requires a path".into());}
-            i+=2;
-        }else{
+    let mut rest = vec!["validate".to_owned()];
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--scope" {
+            if args
+                .get(i + 1)
+                .is_none_or(|v| v.starts_with("--") || v.trim().is_empty())
+            {
+                return Err("--scope requires a path".into());
+            }
+            i += 2;
+        } else {
             rest.push(args[i].clone());
-            i+=1;
+            i += 1;
         }
     }
-    validate_flags(&rest,&["--root","--execution"],&["--admit"])?;
+    validate_flags(&rest, &["--root", "--execution"], &["--admit"])?;
     if !args.iter().any(|arg| arg == "--admit") {
         return Err("validate requires explicit --admit after reviewing the candidate diff".into());
     }
@@ -701,11 +811,16 @@ async fn run_validation(args: &[String]) -> Result<(), Box<dyn std::error::Error
             println!("outcome: validated");
             println!("evidence_id: {evidence_id}");
             println!("commit_head: {commit_head}");
-            let project=codex_orchestrator::project::Project::load(&project_root)?;
-            if project.config.workspace.strategy=="batch-worktree" {
-                if let Err(error)=codex_orchestrator::publication::publish_task(&project_root,&request.task_id).await {
-                    return Err(Box::new(ExitSignal(6,format!("local validation preserved: {error}"))));
-                }
+            let project = codex_orchestrator::project::Project::load(&project_root)?;
+            if project.config.workspace.strategy == "batch-worktree"
+                && let Err(error) =
+                    codex_orchestrator::publication::publish_task(&project_root, &request.task_id)
+                        .await
+            {
+                return Err(Box::new(ExitSignal(
+                    6,
+                    format!("local validation preserved: {error}"),
+                )));
             }
         }
     }
@@ -837,7 +952,7 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let rows = state.execution_summaries(value("--task").as_deref())?;
     let legacy = state.legacy_imports()?;
-    let legacy_runs = legacy_run_rows(&legacy,value("--task").as_deref());
+    let legacy_runs = legacy_run_rows(&legacy, value("--task").as_deref());
     match format.as_str() {
         "json" => println!(
             "{}",
@@ -885,8 +1000,38 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             for row in &legacy_runs {
-                let fields=["task_id","execution_id","status","created_at","updated_at","wall_time_ms","validation_time_ms","attempt_id","runtime_session_id","provider_session_id","provider_turn_id","input_tokens","cached_input_tokens","uncached_input_tokens","cache_hit_percent","output_tokens","reasoning_tokens","total_tokens","usage_completeness","validation_status","human_acceptance","provenance"];
-                println!("{}",fields.iter().map(|key|csv_cell(row.get(*key).unwrap_or(&serde_json::Value::Null))).collect::<Vec<_>>().join(","));
+                let fields = [
+                    "task_id",
+                    "execution_id",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                    "wall_time_ms",
+                    "validation_time_ms",
+                    "attempt_id",
+                    "runtime_session_id",
+                    "provider_session_id",
+                    "provider_turn_id",
+                    "input_tokens",
+                    "cached_input_tokens",
+                    "uncached_input_tokens",
+                    "cache_hit_percent",
+                    "output_tokens",
+                    "reasoning_tokens",
+                    "total_tokens",
+                    "usage_completeness",
+                    "validation_status",
+                    "human_acceptance",
+                    "provenance",
+                ];
+                println!(
+                    "{}",
+                    fields
+                        .iter()
+                        .map(|key| csv_cell(row.get(*key).unwrap_or(&serde_json::Value::Null)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
             }
         }
         _ => {
@@ -911,27 +1056,57 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             for row in &legacy_runs {
-                println!("legacy task={} run={} status={} input={} cached={} output={} usage={} provenance={}",row["task_id"],row["execution_id"],row["status"],row["input_tokens"],row["cached_input_tokens"],row["output_tokens"],row["usage_completeness"],row["provenance"]);
+                println!(
+                    "legacy task={} run={} status={} input={} cached={} output={} usage={} provenance={}",
+                    row["task_id"],
+                    row["execution_id"],
+                    row["status"],
+                    row["input_tokens"],
+                    row["cached_input_tokens"],
+                    row["output_tokens"],
+                    row["usage_completeness"],
+                    row["provenance"]
+                );
             }
         }
     }
     Ok(())
 }
 
-fn legacy_run_rows(imports:&[codex_orchestrator::state::LegacyImportSummary],task:Option<&str>)->Vec<serde_json::Value>{
-    use serde_json::{Value,json};
-    let mut rows=Vec::new();
+fn legacy_run_rows(
+    imports: &[codex_orchestrator::state::LegacyImportSummary],
+    task: Option<&str>,
+) -> Vec<serde_json::Value> {
+    use serde_json::{Value, json};
+    let mut rows = Vec::new();
     for entry in imports {
-        for run in entry.rows["runs"].as_array().into_iter().flatten(){
-            if task.is_some_and(|id|run["task"].as_str()!=Some(id)){continue;}
-            let turns:Vec<_>=entry.rows["turns"].as_array().into_iter().flatten().filter(|t|t["run_id"]==run["id"]).collect();
-            let sum=|key:&str|->Option<i64>{
-                if turns.is_empty(){return None;}
-                turns.iter().try_fold(0i64,|acc,t|acc.checked_add(t[key].as_i64()?))
+        for run in entry.rows["runs"].as_array().into_iter().flatten() {
+            if task.is_some_and(|id| run["task"].as_str() != Some(id)) {
+                continue;
+            }
+            let turns: Vec<_> = entry.rows["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| t["run_id"] == run["id"])
+                .collect();
+            let sum = |key: &str| -> Option<i64> {
+                if turns.is_empty() {
+                    return None;
+                }
+                turns
+                    .iter()
+                    .try_fold(0i64, |acc, t| acc.checked_add(t[key].as_i64()?))
             };
-            let input=sum("input_tokens");let cached=sum("cached_input_tokens");
-            let millis=|v:&Value|v.as_f64().filter(|v|v.is_finite()).map(|v|(v*1000.0).round() as i64);
-            let started=millis(&run["started"]);let ended=millis(&run["ended"]);
+            let input = sum("input_tokens");
+            let cached = sum("cached_input_tokens");
+            let millis = |v: &Value| {
+                v.as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| (v * 1000.0).round() as i64)
+            };
+            let started = millis(&run["started"]);
+            let ended = millis(&run["ended"]);
             rows.push(json!({"task_id":run["task"],"execution_id":format!("legacy:{}:{}",entry.row_digest,run["id"]),"status":run["result"],"created_at":started,"updated_at":ended,"wall_time_ms":started.zip(ended).map(|(a,b)|b.saturating_sub(a)),"validation_time_ms":millis(&run["validation_seconds"]),"provider_session_id":run["session"],"input_tokens":input,"cached_input_tokens":cached,"uncached_input_tokens":input.zip(cached).and_then(|(a,b)|a.checked_sub(b).filter(|n|*n>=0)),"cache_hit_percent":input.zip(cached).filter(|(a,b)|*a>0&&*b<=*a).map(|(a,b)|b as f64*100.0/a as f64),"output_tokens":sum("output_tokens"),"reasoning_tokens":sum("reasoning_output_tokens"),"total_tokens":null,"usage_completeness":"partial","validation_status":null,"human_acceptance":null,"provenance":format!("legacy {}",entry.source_identity)}));
         }
     }

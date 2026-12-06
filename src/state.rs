@@ -601,9 +601,9 @@ impl RepositoryState {
         &self,
         task_id: Option<&str>,
     ) -> Result<Vec<ExecutionSummary>, StateError> {
-        let sql="SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1), NULL, NULL, NULL, NULL, NULL, CASE WHEN e.status='validated' THEN 'passed' WHEN e.status='validation_failed' THEN 'failed' END,NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at";
-        let sql=self.abandonment_aware_sql(sql)?;
-        let mut statement=self.connection.prepare(&sql)?;
+        let sql = "SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1), NULL, NULL, NULL, NULL, NULL, CASE WHEN e.status='validated' THEN 'passed' WHEN e.status='validation_failed' THEN 'failed' END,NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at";
+        let sql = self.abandonment_aware_sql(sql)?;
+        let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map([task_id], |r| {
             Ok(ExecutionSummary {
                 task_id: r.get(0)?,
@@ -634,12 +634,12 @@ impl RepositoryState {
             .collect::<Result<Vec<_>, _>>()
             .map_err(StateError::Sql)?;
         for row in &mut rows {
-            let usage=self.aggregate_usage(&row.execution_id)?;
-            row.input_tokens=usage.input_tokens;
-            row.cached_input_tokens=usage.cached_input_tokens;
-            row.output_tokens=usage.output_tokens;
-            row.reasoning_tokens=usage.reasoning_tokens;
-            row.total_tokens=usage.total_tokens;
+            let usage = self.aggregate_usage(&row.execution_id)?;
+            row.input_tokens = usage.input_tokens;
+            row.cached_input_tokens = usage.cached_input_tokens;
+            row.output_tokens = usage.output_tokens;
+            row.reasoning_tokens = usage.reasoning_tokens;
+            row.total_tokens = usage.total_tokens;
             row.uncached_input_tokens = row
                 .input_tokens
                 .zip(row.cached_input_tokens)
@@ -669,16 +669,28 @@ impl RepositoryState {
         Ok(rows)
     }
 
-    fn abandonment_aware_sql(&self,sql:&str)->Result<String,StateError>{
+    fn abandonment_aware_sql(&self, sql: &str) -> Result<String, StateError> {
         let exists:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='abandoned_executions')",[],|r|r.get(0))?;
-        Ok(if exists {sql.to_owned()}else{sql.replace("CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END","e.status")})
+        Ok(if exists {
+            sql.to_owned()
+        } else {
+            sql.replace("CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END","e.status")
+        })
     }
 
-    fn aggregate_usage(&self, execution_id:&str)->Result<UsageSnapshot,StateError>{
+    fn aggregate_usage(&self, execution_id: &str) -> Result<UsageSnapshot, StateError> {
         // Rank within a provider thread across local attempts; unknown identities
         // remain distinct. A missing latest observation prevents a complete total.
         let mut statement=self.connection.prepare("WITH ranked AS (SELECT pt.cumulative_input_tokens i,pt.cumulative_cached_input_tokens c,pt.cumulative_output_tokens o,pt.cumulative_reasoning_tokens r,pt.cumulative_total_tokens t,ROW_NUMBER() OVER (PARTITION BY rs.provider,rs.provider_session_id IS NULL,COALESCE(rs.provider_session_id,rs.id) ORDER BY a.ordinal DESC,pt.ordinal DESC,pt.id DESC) n FROM runtime_sessions rs JOIN attempts a ON a.id=rs.attempt_id LEFT JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE rs.execution_id=?1) SELECT CASE WHEN COUNT(*)=COUNT(i) THEN SUM(i) END,CASE WHEN COUNT(*)=COUNT(c) THEN SUM(c) END,CASE WHEN COUNT(*)=COUNT(o) THEN SUM(o) END,CASE WHEN COUNT(*)=COUNT(r) THEN SUM(r) END,CASE WHEN COUNT(*)=COUNT(t) THEN SUM(t) END FROM ranked WHERE n=1")?;
-        let usage=statement.query_row([execution_id],|r|Ok(UsageSnapshot{input_tokens:r.get(0)?,cached_input_tokens:r.get(1)?,output_tokens:r.get(2)?,reasoning_tokens:r.get(3)?,total_tokens:r.get(4)?}))?;
+        let usage = statement.query_row([execution_id], |r| {
+            Ok(UsageSnapshot {
+                input_tokens: r.get(0)?,
+                cached_input_tokens: r.get(1)?,
+                output_tokens: r.get(2)?,
+                reasoning_tokens: r.get(3)?,
+                total_tokens: r.get(4)?,
+            })
+        })?;
         Ok(usage)
     }
 
@@ -790,23 +802,24 @@ impl RepositoryState {
         execution_id: &str,
     ) -> Result<Option<ValidationContext>, StateError> {
         let sql=self.abandonment_aware_sql("SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1")?;
-        let context = self.connection.query_row(
-            &sql,
-            [execution_id],
-            |row| Ok(ValidationContext {
-                execution_id: row.get(0)?,
-                status: row.get(1)?,
-                project_root: row.get(2)?,
-                workspace_id: row.get(3)?,
-                workspace_path: row.get(4)?,
-                branch: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                initial_head: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                task_id: row.get(7)?,
-                task_revision_id: row.get(8)?,
-                spec_sha256: row.get(9)?,
-                policy_snapshot: row.get(10)?,
-            }),
-        ).optional()?;
+        let context = self
+            .connection
+            .query_row(&sql, [execution_id], |row| {
+                Ok(ValidationContext {
+                    execution_id: row.get(0)?,
+                    status: row.get(1)?,
+                    project_root: row.get(2)?,
+                    workspace_id: row.get(3)?,
+                    workspace_path: row.get(4)?,
+                    branch: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    initial_head: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    task_id: row.get(7)?,
+                    task_revision_id: row.get(8)?,
+                    spec_sha256: row.get(9)?,
+                    policy_snapshot: row.get(10)?,
+                })
+            })
+            .optional()?;
         Ok(context)
     }
 
@@ -916,7 +929,13 @@ impl RepositoryState {
             |row| row.get(0),
         )?;
         if status != "validation_failed" {
-            transition("execution", Some(status), "validation_failed", ExecutionStatus::parse, ExecutionStatus::permits)?;
+            transition(
+                "execution",
+                Some(status),
+                "validation_failed",
+                ExecutionStatus::parse,
+                ExecutionStatus::permits,
+            )?;
         }
         let now = now_ms()?;
         tx.execute(
@@ -944,17 +963,42 @@ impl RepositoryState {
     }
 
     /// Persist the whole attempt reservation before any side-effecting provider request.
-    pub(crate) fn begin_recovery_attempt(&mut self, context: &RecoveryContext, attempt: &str, session: &str, turn: &str, digest: &str, mode: &str) -> Result<(),StateError> {
-        let tx=self.connection.transaction()?;
+    pub(crate) fn begin_recovery_attempt(
+        &mut self,
+        context: &RecoveryContext,
+        attempt: &str,
+        session: &str,
+        turn: &str,
+        digest: &str,
+        mode: &str,
+    ) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
         let current:String=tx.query_row("SELECT status FROM executions WHERE id=?1 AND id NOT IN (SELECT execution_id FROM abandoned_executions)",[&context.execution_id],|r|r.get(0))?;
-        if current!=context.status || !matches!(current.as_str(),"agent_failed"|"interrupted"|"agent_succeeded"|"validation_failed") {
-            return Err(StateError::Git("execution is not eligible for explicit continuation".into()));
+        if current != context.status
+            || !matches!(
+                current.as_str(),
+                "agent_failed" | "interrupted" | "agent_succeeded" | "validation_failed"
+            )
+        {
+            return Err(StateError::Git(
+                "execution is not eligible for explicit continuation".into(),
+            ));
         }
-        let now=now_ms()?;
-        let ordinal:i64=tx.query_row("SELECT COALESCE(MAX(ordinal),0)+1 FROM attempts WHERE execution_id=?1",[&context.execution_id],|r|r.get(0))?;
-        let mut policy:serde_json::Value=serde_json::from_str(&context.policy_snapshot).map_err(|e|StateError::Git(e.to_string()))?;
-        if let Some(obj)=policy.as_object_mut(){obj.remove("candidate_sha256");}
-        tx.execute("UPDATE executions SET status='running',policy_snapshot=?2,updated_at=?3 WHERE id=?1",params![context.execution_id,policy.to_string(),now])?;
+        let now = now_ms()?;
+        let ordinal: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(ordinal),0)+1 FROM attempts WHERE execution_id=?1",
+            [&context.execution_id],
+            |r| r.get(0),
+        )?;
+        let mut policy: serde_json::Value = serde_json::from_str(&context.policy_snapshot)
+            .map_err(|e| StateError::Git(e.to_string()))?;
+        if let Some(obj) = policy.as_object_mut() {
+            obj.remove("candidate_sha256");
+        }
+        tx.execute(
+            "UPDATE executions SET status='running',policy_snapshot=?2,updated_at=?3 WHERE id=?1",
+            params![context.execution_id, policy.to_string(), now],
+        )?;
         tx.execute("INSERT INTO attempts(id,execution_id,ordinal,status,created_at,updated_at) VALUES (?1,?2,?3,'running',?4,?4)",params![attempt,context.execution_id,ordinal,now])?;
         tx.execute("INSERT INTO runtime_sessions(id,execution_id,attempt_id,provider,status,created_at,updated_at) VALUES (?1,?2,?3,'codex-app-server','running',?4,?4)",params![session,context.execution_id,attempt,now])?;
         tx.execute("INSERT INTO provider_turns(id,runtime_session_id,ordinal,status,created_at,updated_at) VALUES (?1,?2,1,'running',?3,?3)",params![turn,session,now])?;
@@ -964,11 +1008,29 @@ impl RepositoryState {
         Ok(())
     }
 
-    pub(crate) fn abandon(&mut self, context:&RecoveryContext, reason:&str) -> Result<(),StateError> {
-        if reason.trim().is_empty() || !matches!(context.status.as_str(),"agent_failed"|"interrupted"|"agent_succeeded"|"validation_failed") || !matches!(context.turn_status.as_str(),"completed"|"failed"|"interrupted") {
-            return Err(StateError::Git("abandon requires a known terminal turn and owner reason".into()));
+    pub(crate) fn abandon(
+        &mut self,
+        context: &RecoveryContext,
+        reason: &str,
+    ) -> Result<(), StateError> {
+        if reason.trim().is_empty()
+            || !matches!(
+                context.status.as_str(),
+                "agent_failed" | "interrupted" | "agent_succeeded" | "validation_failed"
+            )
+            || !matches!(
+                context.turn_status.as_str(),
+                "completed" | "failed" | "interrupted"
+            )
+        {
+            return Err(StateError::Git(
+                "abandon requires a known terminal turn and owner reason".into(),
+            ));
         }
-        self.connection.execute("INSERT INTO abandoned_executions(execution_id,reason,created_at) VALUES (?1,?2,?3)",params![context.execution_id,reason,now_ms()?])?;
+        self.connection.execute(
+            "INSERT INTO abandoned_executions(execution_id,reason,created_at) VALUES (?1,?2,?3)",
+            params![context.execution_id, reason, now_ms()?],
+        )?;
         Ok(())
     }
 
@@ -977,19 +1039,31 @@ impl RepositoryState {
         execution_id: &str,
     ) -> Result<Option<RecoveryContext>, StateError> {
         let sql=self.abandonment_aware_sql("SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1")?;
-        Ok(self.connection.query_row(
-            &sql,
-            [execution_id],
-            |row| Ok(RecoveryContext {
-                execution_id: row.get(0)?, status: row.get(1)?, project_root: row.get(2)?,
-                workspace_id: row.get(3)?, workspace_path: row.get(4)?, branch: row.get(5)?,
-                initial_head: row.get(6)?, task_id: row.get(7)?, task_revision_id: row.get(8)?,
-                spec_bytes: row.get(9)?, policy_snapshot: row.get(10)?, runtime_session_id: row.get(11)?,
-                provider_session_id: row.get(12)?, attempt_id: row.get(13)?,
-                provider_turn_record_id: row.get(14)?, provider_turn_id: row.get(15)?,
-                runtime_status: row.get(16)?, turn_status: row.get(17)?,
-            }),
-        ).optional()?)
+        Ok(self
+            .connection
+            .query_row(&sql, [execution_id], |row| {
+                Ok(RecoveryContext {
+                    execution_id: row.get(0)?,
+                    status: row.get(1)?,
+                    project_root: row.get(2)?,
+                    workspace_id: row.get(3)?,
+                    workspace_path: row.get(4)?,
+                    branch: row.get(5)?,
+                    initial_head: row.get(6)?,
+                    task_id: row.get(7)?,
+                    task_revision_id: row.get(8)?,
+                    spec_bytes: row.get(9)?,
+                    policy_snapshot: row.get(10)?,
+                    runtime_session_id: row.get(11)?,
+                    provider_session_id: row.get(12)?,
+                    attempt_id: row.get(13)?,
+                    provider_turn_record_id: row.get(14)?,
+                    provider_turn_id: row.get(15)?,
+                    runtime_status: row.get(16)?,
+                    turn_status: row.get(17)?,
+                })
+            })
+            .optional()?)
     }
 
     pub fn task_execution_ids(&self, task_id: &str) -> Result<Vec<String>, StateError> {
@@ -1193,8 +1267,14 @@ fn import_legacy_rows(
         connection: &Connection,
         table: &str,
     ) -> Result<Vec<serde_json::Value>, StateError> {
-        let order=match table {"runs"=>"id","turns"=>"run_id,ordinal","verified"=>"task,head",_=>return Err(StateError::Git("unexpected legacy table".into()))};
-        let mut statement = connection.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
+        let order = match table {
+            "runs" => "id",
+            "turns" => "run_id,ordinal",
+            "verified" => "task,head",
+            _ => return Err(StateError::Git("unexpected legacy table".into())),
+        };
+        let mut statement =
+            connection.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
         let names: Vec<String> = statement
             .column_names()
             .iter()
@@ -1261,8 +1341,17 @@ fn import_legacy_rows(
         tx.commit()?;
         return Ok(summary);
     }
-    let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE row_digest=?1)",[&row_digest],|r|r.get(0))?;
-    if duplicate {return Err(StateError::Git("identical legacy rows already imported from another source; refusing duplicate usage".into()));}
+    let duplicate: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE row_digest=?1)",
+        [&row_digest],
+        |r| r.get(0),
+    )?;
+    if duplicate {
+        return Err(StateError::Git(
+            "identical legacy rows already imported from another source; refusing duplicate usage"
+                .into(),
+        ));
+    }
     let imported_at = now_ms()?;
     let summary = LegacyImportSummary {
         source_identity: source_identity.clone(),
@@ -1709,27 +1798,49 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_usage_deduplicates_resumed_provider_threads_and_refuses_partial_totals(){
-        let mut fixture=Fixture::new();
+    fn cumulative_usage_deduplicates_resumed_provider_threads_and_refuses_partial_totals() {
+        let mut fixture = Fixture::new();
         fixture.record_chain();
-        let state=&mut fixture.state;
-        let snapshot=|input|UsageSnapshot{input_tokens:Some(input),cached_input_tokens:Some(input/2),output_tokens:Some(2),reasoning_tokens:Some(0),total_tokens:Some(input+2)};
-        state.record_turn_usage("turn-1",&snapshot(100),&snapshot(100)).unwrap();
-        state.create_attempt("attempt-2","execution-1",2).unwrap();
-        state.create_runtime_session("session-2","execution-1","attempt-2","codex").unwrap();
-        state.set_runtime_session_id("session-2","provider-session-real-id").unwrap();
-        state.create_provider_turn("turn-2","session-2",1,Some("provider-turn-next")).unwrap();
-        state.record_turn_usage("turn-2",&snapshot(50),&snapshot(150)).unwrap();
-        let rows=state.execution_summaries(None).unwrap();
-        assert_eq!(rows[0].input_tokens,Some(150));
-        assert_eq!(rows[0].usage_completeness,"complete");
-        state.create_attempt("attempt-3","execution-1",3).unwrap();
-        state.create_runtime_session("session-3","execution-1","attempt-3","codex").unwrap();
-        state.set_runtime_session_id("session-3","different-provider-thread").unwrap();
-        state.create_provider_turn("turn-3","session-3",1,None).unwrap();
-        let rows=state.execution_summaries(None).unwrap();
-        assert_eq!(rows[0].input_tokens,None);
-        assert_eq!(rows[0].usage_completeness,"partial");
+        let state = &mut fixture.state;
+        let snapshot = |input| UsageSnapshot {
+            input_tokens: Some(input),
+            cached_input_tokens: Some(input / 2),
+            output_tokens: Some(2),
+            reasoning_tokens: Some(0),
+            total_tokens: Some(input + 2),
+        };
+        state
+            .record_turn_usage("turn-1", &snapshot(100), &snapshot(100))
+            .unwrap();
+        state.create_attempt("attempt-2", "execution-1", 2).unwrap();
+        state
+            .create_runtime_session("session-2", "execution-1", "attempt-2", "codex")
+            .unwrap();
+        state
+            .set_runtime_session_id("session-2", "provider-session-real-id")
+            .unwrap();
+        state
+            .create_provider_turn("turn-2", "session-2", 1, Some("provider-turn-next"))
+            .unwrap();
+        state
+            .record_turn_usage("turn-2", &snapshot(50), &snapshot(150))
+            .unwrap();
+        let rows = state.execution_summaries(None).unwrap();
+        assert_eq!(rows[0].input_tokens, Some(150));
+        assert_eq!(rows[0].usage_completeness, "complete");
+        state.create_attempt("attempt-3", "execution-1", 3).unwrap();
+        state
+            .create_runtime_session("session-3", "execution-1", "attempt-3", "codex")
+            .unwrap();
+        state
+            .set_runtime_session_id("session-3", "different-provider-thread")
+            .unwrap();
+        state
+            .create_provider_turn("turn-3", "session-3", 1, None)
+            .unwrap();
+        let rows = state.execution_summaries(None).unwrap();
+        assert_eq!(rows[0].input_tokens, None);
+        assert_eq!(rows[0].usage_completeness, "partial");
     }
 
     #[test]
