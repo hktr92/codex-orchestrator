@@ -558,7 +558,7 @@ impl RepositoryState {
     ) -> Result<(), StateError> {
         let detail = detail.map(redact_and_bound);
         let inserted=self.connection.execute(
-            "INSERT INTO execution_events(execution_id,phase,outcome,detail,created_at,attempt_id,runtime_session_id,provider_session_id,provider_turn_id) SELECT ?1,?2,?3,?4,?5,(SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY a.ordinal DESC LIMIT 1),(SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id WHERE rs.execution_id=e.id ORDER BY pt.ordinal DESC LIMIT 1) FROM executions e WHERE e.id=?1",
+            "INSERT INTO execution_events(execution_id,phase,outcome,detail,created_at,attempt_id,runtime_session_id,provider_session_id,provider_turn_id) SELECT ?1,?2,?3,?4,?5,(SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY a.ordinal DESC LIMIT 1),(SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1) FROM executions e WHERE e.id=?1",
             params![execution_id, phase, outcome, detail, now_ms()?],
         )?;
         ensure_updated("execution event", inserted as u64)?;
@@ -601,7 +601,7 @@ impl RepositoryState {
         &self,
         task_id: Option<&str>,
     ) -> Result<Vec<ExecutionSummary>, StateError> {
-        let mut statement = self.connection.prepare("SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id WHERE rs.execution_id=e.id ORDER BY pt.ordinal DESC LIMIT 1), (SELECT SUM((SELECT pt.cumulative_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_cached_input_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_output_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_reasoning_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT SUM((SELECT pt.cumulative_total_tokens FROM provider_turns pt WHERE pt.runtime_session_id=rs.id ORDER BY pt.ordinal DESC LIMIT 1)) FROM runtime_sessions rs WHERE rs.execution_id=e.id), (SELECT CASE WHEN exit_code=0 THEN 'passed' ELSE 'failed' END FROM validation_evidence ve WHERE ve.execution_id=e.id ORDER BY ve.created_at DESC LIMIT 1),NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at").map_err(StateError::Sql)?;
+        let mut statement = self.connection.prepare("SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1), NULL, NULL, NULL, NULL, NULL, CASE WHEN e.status='validated' THEN 'passed' WHEN e.status='validation_failed' THEN 'failed' END,NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at").map_err(StateError::Sql)?;
         let rows = statement.query_map([task_id], |r| {
             Ok(ExecutionSummary {
                 task_id: r.get(0)?,
@@ -632,6 +632,12 @@ impl RepositoryState {
             .collect::<Result<Vec<_>, _>>()
             .map_err(StateError::Sql)?;
         for row in &mut rows {
+            let usage=self.aggregate_usage(&row.execution_id)?;
+            row.input_tokens=usage.input_tokens;
+            row.cached_input_tokens=usage.cached_input_tokens;
+            row.output_tokens=usage.output_tokens;
+            row.reasoning_tokens=usage.reasoning_tokens;
+            row.total_tokens=usage.total_tokens;
             row.uncached_input_tokens = row
                 .input_tokens
                 .zip(row.cached_input_tokens)
@@ -659,6 +665,14 @@ impl RepositoryState {
             row.validation_time_ms = self.validation_duration_ms(&row.execution_id)?;
         }
         Ok(rows)
+    }
+
+    fn aggregate_usage(&self, execution_id:&str)->Result<UsageSnapshot,StateError>{
+        // Rank within a provider thread across local attempts; unknown identities
+        // remain distinct. A missing latest observation prevents a complete total.
+        let statement=self.connection.prepare("WITH ranked AS (SELECT pt.cumulative_input_tokens i,pt.cumulative_cached_input_tokens c,pt.cumulative_output_tokens o,pt.cumulative_reasoning_tokens r,pt.cumulative_total_tokens t,ROW_NUMBER() OVER (PARTITION BY rs.provider,rs.provider_session_id IS NULL,COALESCE(rs.provider_session_id,rs.id) ORDER BY a.ordinal DESC,pt.ordinal DESC,pt.id DESC) n FROM runtime_sessions rs JOIN attempts a ON a.id=rs.attempt_id LEFT JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE rs.execution_id=?1) SELECT CASE WHEN COUNT(*)=COUNT(i) THEN SUM(i) END,CASE WHEN COUNT(*)=COUNT(c) THEN SUM(c) END,CASE WHEN COUNT(*)=COUNT(o) THEN SUM(o) END,CASE WHEN COUNT(*)=COUNT(r) THEN SUM(r) END,CASE WHEN COUNT(*)=COUNT(t) THEN SUM(t) END FROM ranked WHERE n=1")?;
+        let usage=statement.query_row([execution_id],|r|Ok(UsageSnapshot{input_tokens:r.get(0)?,cached_input_tokens:r.get(1)?,output_tokens:r.get(2)?,reasoning_tokens:r.get(3)?,total_tokens:r.get(4)?}))?;
+        Ok(usage)
     }
 
     fn validation_duration_ms(&self, execution_id: &str) -> Result<Option<i64>, StateError> {
@@ -1166,7 +1180,8 @@ fn import_legacy_rows(
         connection: &Connection,
         table: &str,
     ) -> Result<Vec<serde_json::Value>, StateError> {
-        let mut statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
+        let order=match table {"runs"=>"id","turns"=>"run_id,ordinal","verified"=>"task,head",_=>return Err(StateError::Git("unexpected legacy table".into()))};
+        let mut statement = connection.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
         let names: Vec<String> = statement
             .column_names()
             .iter()
@@ -1233,6 +1248,8 @@ fn import_legacy_rows(
         tx.commit()?;
         return Ok(summary);
     }
+    let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE row_digest=?1)",[&row_digest],|r|r.get(0))?;
+    if duplicate {return Err(StateError::Git("identical legacy rows already imported from another source; refusing duplicate usage".into()));}
     let imported_at = now_ms()?;
     let summary = LegacyImportSummary {
         source_identity: source_identity.clone(),

@@ -1139,7 +1139,9 @@ pub async fn recover_attempt(root:&Path,execution_id:&str,codex_executable:PathB
     let effective=project.effective(task,Some(model),Some(effort))?;
     let seconds=project.config.runtime.command_timeout_seconds;
     let policy_hash=crate::validation::policy_digest(&project.root,&effective.validation,seconds)?;
-    if policy["validation_policy_sha256"].as_str()!=Some(&policy_hash) || crate::validation::policy_digest(&path,&effective.validation,seconds)?!=policy_hash{return Err("validation policy changed".into());}
+    if policy["validation_policy_sha256"].as_str()!=Some(policy_hash.as_str()) || crate::validation::policy_digest(&path,&effective.validation,seconds)?!=policy_hash{return Err("validation policy changed".into());}
+    let other:bool=state.connection().query_row("SELECT EXISTS(SELECT 1 FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE w.path=?1 AND e.id!=?2 AND e.status IN ('queued','running','unknown','interrupted','agent_succeeded','validation_failed') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id))",rusqlite::params![context.workspace_path,execution_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if other{return Err("another unresolved execution owns this workspace".into());}
     let old_thread=context.provider_session_id.as_ref().ok_or("provider session unknown")?;
     let old_turn=context.provider_turn_id.as_ref().ok_or("provider turn unknown")?;
     // Non-model history check: no newer or active turn can be silently adopted.
@@ -1152,7 +1154,7 @@ pub async fn recover_attempt(root:&Path,execution_id:&str,codex_executable:PathB
     adapter.shutdown().await;
     let history=history.map_err(|e|e.to_string())?;
     let latest=history.pointer("/thread/turns").and_then(Value::as_array).and_then(|turns|turns.last()).ok_or("missing provider turn history")?;
-    if history.pointer("/thread/status/type").and_then(Value::as_str)!=Some("idle") || latest["id"].as_str()!=Some(old_turn) || latest["status"].as_str()!=Some(&context.turn_status){return Err("provider thread is not confirmed idle at the recorded terminal turn".into());}
+    if history.pointer("/thread/status/type").and_then(Value::as_str)!=Some("idle") || latest["id"].as_str()!=Some(old_turn.as_str()) || latest["status"].as_str()!=Some(context.turn_status.as_str()){return Err("provider thread is not confirmed idle at the recorded terminal turn".into());}
     if let Some(reason)=abandon_reason{
         state.abandon(&context,reason).map_err(|e|e.to_string())?;
         return Ok(None);
@@ -1162,6 +1164,13 @@ pub async fn recover_attempt(root:&Path,execution_id:&str,codex_executable:PathB
     let options=RunOptions{project_root:project.root.clone(),task_id:task.metadata.id.clone(),codex_executable,interactive:false,model_override:None,effort_override:None};
     // Keep recovery unattended; never broaden stored network/approval policy.
     if policy["network_access"].as_bool()!=Some(effective.network){return Err("network policy changed".into());}
+    let version=controls::installed_version(options.codex_executable.to_str().ok_or("non-UTF8 executable")?).map_err(|e|e.to_string())?;
+    let mut probe=controls::default_config(&options.codex_executable,&path);
+    probe.startup_timeout=Duration::from_secs(project.config.runtime.startup_timeout_seconds);
+    probe.request_timeout=Duration::from_secs(project.config.runtime.request_timeout_seconds);
+    probe.shutdown_timeout=Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
+    let (_,capabilities)=controls::check_compatibility(probe,version).await.map_err(|e|e.to_string())?;
+    if !capabilities.models.iter().any(|m|(m.id==effective.model||m.model==effective.model)&&effort_supported(m,&effective.effort)){return Err("stored model or effort is unavailable".into());}
     let instructions=read_workspace_instructions(&path)?;
     let prompt=format!("Continue the explicitly reviewed existing candidate. Preserve its changes; address remaining task requirements.\n\n{}",make_prompt(task,&instructions)?);
     let attempt_id=new_id("attempt");let session_id=new_id("session");let turn_record_id=new_id("provider-turn");

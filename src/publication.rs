@@ -50,7 +50,7 @@ pub(crate) async fn publish_locked(project:&Project,state:&RepositoryState,works
     let pending:Option<(String,String)>=state.connection().query_row("SELECT head,status FROM publication WHERE branch=?1",[branch],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
     if pending.as_ref().is_some_and(|(h,s)|s=="pending"&&h!=head) {return Err("another publication HEAD is pending; reconcile first".into());}
     mark(state,branch,head,"pending",None)?;
-    let result=async {
+    let result:Result<String,String>=async {
         let remote=&project.config.remote;
         let fetch=git(workspace,&["remote","get-url",remote]).await?;
         let push=git(workspace,&["remote","get-url","--push",remote]).await?;
@@ -71,13 +71,13 @@ pub(crate) async fn publish_locked(project:&Project,state:&RepositoryState,works
         if observed!=format!("{head}\t{reference}") {return Err("remote HEAD not confirmed".into());}
         if ahead.is_empty(){return Ok("branch published; PR deferred until validated commit".to_owned());}
         let owner=repo.split('/').next().ok_or("invalid repository")?;
-        let qualified=format!("{owner}:{branch}");
         let fields="number,state,isDraft,headRefName,baseRefName,isCrossRepository,headRepositoryOwner";
         let lookup=|| async {
-            let raw=command(workspace,&["gh","pr","list","--repo",&repo,"--head",&qualified,"--state","all","--limit","20","--json",fields]).await?;
+            let raw=command(workspace,&["gh","pr","list","--repo",&repo,"--head",branch,"--state","all","--limit","20","--json",fields]).await?;
             serde_json::from_str::<Vec<Value>>(&raw).map_err(|e|format!("invalid PR list: {e}"))
         };
         let mut prs=lookup().await?;
+        if prs.len()>=20{return Err("PR lookup reached its limit; owner review required".into());}
         if prs.is_empty() {
             // If creation is ambiguous, leave pending; publish-only queries again.
             command(workspace,&["gh","pr","create","--repo",&repo,"--head",branch,"--base",&project.config.base_branch,"--draft","--title",&format!("Batch {branch}"),"--body","Host-published validated batch; human review required."]).await?;

@@ -812,11 +812,12 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let rows = state.execution_summaries(value("--task").as_deref())?;
     let legacy = state.legacy_imports()?;
+    let legacy_runs = legacy_run_rows(&legacy,value("--task").as_deref());
     match format.as_str() {
         "json" => println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"native_executions": rows, "legacy_imports": legacy})
+                &serde_json::json!({"native_executions": rows, "legacy_runs":legacy_runs,"legacy_imports": legacy})
             )?
         ),
         "csv" => {
@@ -858,23 +859,9 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .join(",")
                 );
             }
-            for entry in legacy {
-                let mut values = vec![serde_json::Value::Null; 22];
-                values[2] = "historical-import-summary".into();
-                values[18] = format!(
-                    "runs={} turns={} verified={} orphan_turns={}",
-                    entry.runs, entry.turns, entry.verified, entry.orphan_turns
-                )
-                .into();
-                values[21] = format!(
-                    "legacy source {}; imported rows are separate historical records",
-                    entry.source_identity
-                )
-                .into();
-                println!(
-                    "{}",
-                    values.iter().map(csv_cell).collect::<Vec<_>>().join(",")
-                );
+            for row in &legacy_runs {
+                let fields=["task_id","execution_id","status","created_at","updated_at","wall_time_ms","validation_time_ms","attempt_id","runtime_session_id","provider_session_id","provider_turn_id","input_tokens","cached_input_tokens","uncached_input_tokens","cache_hit_percent","output_tokens","reasoning_tokens","total_tokens","usage_completeness","validation_status","human_acceptance","provenance"];
+                println!("{}",fields.iter().map(|key|csv_cell(row.get(*key).unwrap_or(&serde_json::Value::Null))).collect::<Vec<_>>().join(","));
             }
         }
         _ => {
@@ -898,21 +885,32 @@ fn run_report(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     row.provenance
                 );
             }
-            for entry in legacy {
-                println!(
-                    "legacy-history source={} runs={} turns={} verified={} orphan_turns={} imported_at_ms={} digest={} (historical only; excluded from native evidence and usage totals)",
-                    entry.source_identity,
-                    entry.runs,
-                    entry.turns,
-                    entry.verified,
-                    entry.orphan_turns,
-                    entry.imported_at,
-                    entry.row_digest
-                );
+            for row in &legacy_runs {
+                println!("legacy task={} run={} status={} input={} cached={} output={} usage={} provenance={}",row["task_id"],row["execution_id"],row["status"],row["input_tokens"],row["cached_input_tokens"],row["output_tokens"],row["usage_completeness"],row["provenance"]);
             }
         }
     }
     Ok(())
+}
+
+fn legacy_run_rows(imports:&[codex_orchestrator::state::LegacyImportSummary],task:Option<&str>)->Vec<serde_json::Value>{
+    use serde_json::{Value,json};
+    let mut rows=Vec::new();
+    for entry in imports {
+        for run in entry.rows["runs"].as_array().into_iter().flatten(){
+            if task.is_some_and(|id|run["task"].as_str()!=Some(id)){continue;}
+            let turns:Vec<_>=entry.rows["turns"].as_array().into_iter().flatten().filter(|t|t["run_id"]==run["id"]).collect();
+            let sum=|key:&str|->Option<i64>{
+                if turns.is_empty(){return None;}
+                turns.iter().try_fold(0i64,|acc,t|acc.checked_add(t[key].as_i64()?))
+            };
+            let input=sum("input_tokens");let cached=sum("cached_input_tokens");
+            let millis=|v:&Value|v.as_f64().filter(|v|v.is_finite()).map(|v|(v*1000.0).round() as i64);
+            let started=millis(&run["started"]);let ended=millis(&run["ended"]);
+            rows.push(json!({"task_id":run["task"],"execution_id":format!("legacy:{}:{}",entry.row_digest,run["id"]),"status":run["result"],"created_at":started,"updated_at":ended,"wall_time_ms":started.zip(ended).map(|(a,b)|b.saturating_sub(a)),"validation_time_ms":millis(&run["validation_seconds"]),"provider_session_id":run["session"],"input_tokens":input,"cached_input_tokens":cached,"uncached_input_tokens":input.zip(cached).and_then(|(a,b)|a.checked_sub(b).filter(|n|*n>=0)),"cache_hit_percent":input.zip(cached).filter(|(a,b)|*a>0&&*b<=*a).map(|(a,b)|b as f64*100.0/a as f64),"output_tokens":sum("output_tokens"),"reasoning_tokens":sum("reasoning_output_tokens"),"total_tokens":null,"usage_completeness":"partial","validation_status":null,"human_acceptance":null,"provenance":format!("legacy {}",entry.source_identity)}));
+        }
+    }
+    rows
 }
 
 fn csv_cell(value: &serde_json::Value) -> String {

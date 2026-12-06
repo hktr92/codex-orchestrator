@@ -109,6 +109,8 @@ struct Evidence {
 /// A read-only view over the existing runner database. An absent database is an empty state.
 pub struct EvidenceStore {
     connection: Option<Connection>,
+    legacy_pending: bool,
+    legacy_tasks: BTreeSet<String>,
 }
 impl EvidenceStore {
     pub fn open(repository: &Path) -> Result<Self, String> {
@@ -116,15 +118,34 @@ impl EvidenceStore {
             repository,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
-        let db = PathBuf::from(common).join("orchestrator-task-state/runtime.sqlite3");
+        let dir=PathBuf::from(common).join("orchestrator-task-state");
+        let db = dir.join("runtime.sqlite3");
+        let legacy=dir.join("usage.sqlite3");
+        let mut legacy_pending=legacy.is_file();
+        let mut legacy_tasks=BTreeSet::new();
         if !db.exists() {
-            return Ok(Self { connection: None });
+            return Ok(Self { connection: None,legacy_pending,legacy_tasks });
         }
         let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| format!("open runner state read-only: {error}"))?;
-        Ok(Self {
-            connection: Some(connection),
-        })
+        let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_imports')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if exists {
+            let mut statement=connection.prepare("SELECT source_identity,source_sha256,rows_json FROM legacy_imports").map_err(|e|e.to_string())?;
+            let rows=statement.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(|e|e.to_string())?;
+            for row in rows {
+                let (source,sha,raw)=row.map_err(|e|e.to_string())?;
+                if legacy.is_file() && legacy.canonicalize().map_err(|e|e.to_string())?.to_string_lossy()==source {
+                    use sha2::Digest;
+                    let actual=format!("{:x}",sha2::Sha256::digest(std::fs::read(&legacy).map_err(|e|e.to_string())?));
+                    legacy_pending=actual!=sha;
+                }
+                let value:serde_json::Value=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+                for row in value["verified"].as_array().into_iter().flatten(){
+                    if let Some(task)=row["task"].as_str(){legacy_tasks.insert(task.to_owned());}
+                }
+            }
+        }
+        Ok(Self { connection: Some(connection),legacy_pending,legacy_tasks })
     }
     fn evidence(&self, id: &str) -> Result<Vec<EvidenceRow>, String> {
         let Some(connection) = &self.connection else {
@@ -229,7 +250,7 @@ pub fn plan(
             && !r
                 .blocked_reasons
                 .iter()
-                .any(|reason| reason.contains("unresolved execution status"))
+                .any(|reason| reason.contains("unresolved execution status") || reason.contains("publication pending") || reason.contains("legacy state not imported"))
     });
     let next = eligible_ids.first().cloned();
     Ok(TaskPlan {
@@ -361,6 +382,14 @@ fn evaluate_task(
         if is_ancestor(repository, &target, &base)? {
             result.validated = has_valid_evidence(project, task, repository, &base, store, false)?;
         }
+    }
+    if store.legacy_pending {
+        result.eligible=false;
+        result.blocked_reasons.push("legacy state not imported or changed since import; reconcile before Rust execution".into());
+    }
+    if !result.validated && store.legacy_tasks.contains(&task.metadata.id) {
+        result.eligible=false;
+        result.blocked_reasons.push("historical verified row requires explicit revalidate-legacy".into());
     }
     if result.validated {
         result.eligible = false;
