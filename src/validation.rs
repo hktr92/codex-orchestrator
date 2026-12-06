@@ -590,7 +590,8 @@ pub async fn admit_validate_commit(
             check_snapshot(&repository.root, report)?;
             verify_spec_and_policy(&project_root, report)?;
             let tree = git_text(&repository.root, &["write-tree"])?;
-            let intent=serde_json::json!({"candidate_sha256":report.candidate_sha256,"reviewed_paths":reviewed,"candidate_commands":candidate_results,"spec_sha256":report.spec_sha256,"validation_policy_sha256":report.validation_policy_sha256}).to_string();
+            let attempt_id=state.recovery_context(&report.execution_id).map_err(|e|e.to_string())?.ok_or("missing execution attempt")?.attempt_id;
+            let intent=serde_json::json!({"attempt_id":attempt_id,"candidate_sha256":report.candidate_sha256,"reviewed_paths":reviewed,"candidate_commands":candidate_results,"spec_sha256":report.spec_sha256,"validation_policy_sha256":report.validation_policy_sha256}).to_string();
             state.connection().execute("INSERT INTO commit_intents(execution_id,parent,tree,evidence) VALUES (?1,?2,?3,?4) ON CONFLICT(execution_id) DO UPDATE SET parent=excluded.parent,tree=excluded.tree,evidence=excluded.evidence",rusqlite::params![report.execution_id,candidate,tree,intent]).map_err(|e|e.to_string())?;
             let committed = git(
                 &repository.root,
@@ -750,7 +751,8 @@ pub async fn retry_committed(root:&Path,execution_id:&str,expected_head:&str)->R
     if repo.root!=report.workspace_path || repo.common_dir!=state.paths().common_dir{return Err("workspace ownership mismatch".into());}
     let (parent,tree,raw):(String,String,Option<String>)=state.connection().query_row("SELECT parent,tree,evidence FROM commit_intents WHERE execution_id=?1",[execution_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|format!("no durable host commit intent: {e}"))?;
     let intent:serde_json::Value=serde_json::from_str(&raw.ok_or("missing reviewed commit intent")?).map_err(|e|e.to_string())?;
-    if parent!=report.initial_head || intent["candidate_sha256"]!=report.candidate_sha256 || intent["validation_policy_sha256"]!=report.validation_policy_sha256 || intent["spec_sha256"]!=report.spec_sha256{return Err("commit intent differs from admitted execution".into());}
+    let attempt=state.recovery_context(execution_id).map_err(|e|e.to_string())?.ok_or("missing execution attempt")?.attempt_id;
+    if intent["attempt_id"]!=attempt || parent!=report.initial_head || intent["candidate_sha256"]!=report.candidate_sha256 || intent["validation_policy_sha256"]!=report.validation_policy_sha256 || intent["spec_sha256"]!=report.spec_sha256{return Err("commit intent differs from admitted execution".into());}
     verify_candidate_identity(&repo.root,&report.branch,expected_head)?;
     if git_text(&repo.root,&["rev-list","--parents","-n","1","HEAD"])?!=format!("{expected_head} {parent}") || git_text(&repo.root,&["rev-parse","HEAD^{tree}"])?!=tree || !changed_paths(&repo.root)?.is_empty(){return Err("commit is not the exact clean host-produced tree".into());}
     verify_spec_and_policy(&project.root,&report)?;

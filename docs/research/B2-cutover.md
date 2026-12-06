@@ -23,3 +23,5 @@ Do not import the real Python history while B2 is being built or validated with 
 7. Fallback: stop Rust and inspect its execution/publication history and worktrees. Python does not know Rust's verified records; do not execute Python next on stale history. Explicitly reconcile each Rust-completed task into Python using owner-reviewed exact commit validation-only (no agent), preserving ancestry, before any fallback next. Never run both runners concurrently. If state or commits are ambiguous, stop and resolve manually rather than changing SQLite.
 
 Review limitations: local compile and test execution are owner-side; no live provider call, real PR creation or actual legacy DB import was performed by reviewer. This runbook is a proposed owner workflow, not a cutover decision.
+
+Offline integration fixture `tests/batch_flow.rs` exercises real batch worktree and local bare remote with a fake provider and fake GitHub identity/gh responses. It simulates an ambiguous PR create result after validated push and confirms publish-only reuses the PR without another provider turn. The reviewer has not run the fixture; it is part of the local acceptance gate.

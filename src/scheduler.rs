@@ -499,6 +499,10 @@ fn has_valid_evidence_inner(
             task.metadata.id
         ));
     }
+    if store.legacy_pending {
+        visiting.remove(&task.metadata.id);
+        return Ok(false);
+    }
     if !store.unresolved(&task.metadata.id)?.is_empty()
         || !store
             .unresolved_workspace(&planned_workspace_path(project, task, repository))?

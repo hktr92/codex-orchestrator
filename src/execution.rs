@@ -459,6 +459,7 @@ async fn execute_attempt(options:&RunOptions, project:&Project, state:&mut Repos
     };
 
     let started = if let Some(id)=resume {
+        state.set_runtime_session_id(&session_id,&id).map_err(|e|e.to_string())?;
         let thread=ThreadId(id);
         adapter.resume_thread(thread.clone()).await.map(|_|thread)
     }else{adapter.start_thread().await};

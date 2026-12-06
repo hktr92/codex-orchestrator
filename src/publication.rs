@@ -71,7 +71,7 @@ pub(crate) async fn publish_locked(project:&Project,state:&RepositoryState,works
         if observed!=format!("{head}\t{reference}") {return Err("remote HEAD not confirmed".into());}
         if ahead.is_empty(){return Ok("branch published; PR deferred until validated commit".to_owned());}
         let owner=repo.split('/').next().ok_or("invalid repository")?;
-        let fields="number,state,isDraft,headRefName,baseRefName,isCrossRepository,headRepositoryOwner";
+        let fields="number,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,headRepositoryOwner";
         let lookup=|| async {
             let raw=command(workspace,&["gh","pr","list","--repo",&repo,"--head",branch,"--state","all","--limit","20","--json",fields]).await?;
             serde_json::from_str::<Vec<Value>>(&raw).map_err(|e|format!("invalid PR list: {e}"))
@@ -85,7 +85,7 @@ pub(crate) async fn publish_locked(project:&Project,state:&RepositoryState,works
         }
         if prs.len()!=1 {return Err("ambiguous PR identity; owner review required".into());}
         let pr=&prs[0];
-        if pr["state"]!="OPEN" || pr["isDraft"]!=true || pr["headRefName"]!=branch || pr["baseRefName"]!=project.config.base_branch || pr["isCrossRepository"]!=false || pr["headRepositoryOwner"]["login"].as_str()!=Some(owner) {return Err("conflicting PR identity/state; owner review required".into());}
+        if pr["state"]!="OPEN" || pr["isDraft"]!=true || pr["headRefName"]!=branch || pr["headRefOid"]!=head || pr["baseRefName"]!=project.config.base_branch || pr["isCrossRepository"]!=false || pr["headRepositoryOwner"]["login"].as_str()!=Some(owner) {return Err("conflicting PR identity/state; owner review required".into());}
         let number=pr["number"].as_u64().ok_or("missing PR number")?;
         Ok(format!("PR #{number}"))
     }.await;

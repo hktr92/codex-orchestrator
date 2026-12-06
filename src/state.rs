@@ -677,7 +677,7 @@ impl RepositoryState {
     fn aggregate_usage(&self, execution_id:&str)->Result<UsageSnapshot,StateError>{
         // Rank within a provider thread across local attempts; unknown identities
         // remain distinct. A missing latest observation prevents a complete total.
-        let statement=self.connection.prepare("WITH ranked AS (SELECT pt.cumulative_input_tokens i,pt.cumulative_cached_input_tokens c,pt.cumulative_output_tokens o,pt.cumulative_reasoning_tokens r,pt.cumulative_total_tokens t,ROW_NUMBER() OVER (PARTITION BY rs.provider,rs.provider_session_id IS NULL,COALESCE(rs.provider_session_id,rs.id) ORDER BY a.ordinal DESC,pt.ordinal DESC,pt.id DESC) n FROM runtime_sessions rs JOIN attempts a ON a.id=rs.attempt_id LEFT JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE rs.execution_id=?1) SELECT CASE WHEN COUNT(*)=COUNT(i) THEN SUM(i) END,CASE WHEN COUNT(*)=COUNT(c) THEN SUM(c) END,CASE WHEN COUNT(*)=COUNT(o) THEN SUM(o) END,CASE WHEN COUNT(*)=COUNT(r) THEN SUM(r) END,CASE WHEN COUNT(*)=COUNT(t) THEN SUM(t) END FROM ranked WHERE n=1")?;
+        let mut statement=self.connection.prepare("WITH ranked AS (SELECT pt.cumulative_input_tokens i,pt.cumulative_cached_input_tokens c,pt.cumulative_output_tokens o,pt.cumulative_reasoning_tokens r,pt.cumulative_total_tokens t,ROW_NUMBER() OVER (PARTITION BY rs.provider,rs.provider_session_id IS NULL,COALESCE(rs.provider_session_id,rs.id) ORDER BY a.ordinal DESC,pt.ordinal DESC,pt.id DESC) n FROM runtime_sessions rs JOIN attempts a ON a.id=rs.attempt_id LEFT JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE rs.execution_id=?1) SELECT CASE WHEN COUNT(*)=COUNT(i) THEN SUM(i) END,CASE WHEN COUNT(*)=COUNT(c) THEN SUM(c) END,CASE WHEN COUNT(*)=COUNT(o) THEN SUM(o) END,CASE WHEN COUNT(*)=COUNT(r) THEN SUM(r) END,CASE WHEN COUNT(*)=COUNT(t) THEN SUM(t) END FROM ranked WHERE n=1")?;
         let usage=statement.query_row([execution_id],|r|Ok(UsageSnapshot{input_tokens:r.get(0)?,cached_input_tokens:r.get(1)?,output_tokens:r.get(2)?,reasoning_tokens:r.get(3)?,total_tokens:r.get(4)?}))?;
         Ok(usage)
     }
@@ -789,8 +789,9 @@ impl RepositoryState {
         &self,
         execution_id: &str,
     ) -> Result<Option<ValidationContext>, StateError> {
+        let sql=self.abandonment_aware_sql("SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1")?;
         let context = self.connection.query_row(
-            "SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1",
+            &sql,
             [execution_id],
             |row| Ok(ValidationContext {
                 execution_id: row.get(0)?,
@@ -1705,6 +1706,30 @@ mod tests {
         assert_eq!(rows[0].input_tokens, None);
         assert_eq!(rows[0].total_tokens, None);
         assert_eq!(rows[0].human_acceptance, None);
+    }
+
+    #[test]
+    fn cumulative_usage_deduplicates_resumed_provider_threads_and_refuses_partial_totals(){
+        let mut fixture=Fixture::new();
+        fixture.record_chain();
+        let state=&mut fixture.state;
+        let snapshot=|input|UsageSnapshot{input_tokens:Some(input),cached_input_tokens:Some(input/2),output_tokens:Some(2),reasoning_tokens:Some(0),total_tokens:Some(input+2)};
+        state.record_turn_usage("turn-1",&snapshot(100),&snapshot(100)).unwrap();
+        state.create_attempt("attempt-2","execution-1",2).unwrap();
+        state.create_runtime_session("session-2","execution-1","attempt-2","codex").unwrap();
+        state.set_runtime_session_id("session-2","provider-session-real-id").unwrap();
+        state.create_provider_turn("turn-2","session-2",1,Some("provider-turn-next")).unwrap();
+        state.record_turn_usage("turn-2",&snapshot(50),&snapshot(150)).unwrap();
+        let rows=state.execution_summaries(None).unwrap();
+        assert_eq!(rows[0].input_tokens,Some(150));
+        assert_eq!(rows[0].usage_completeness,"complete");
+        state.create_attempt("attempt-3","execution-1",3).unwrap();
+        state.create_runtime_session("session-3","execution-1","attempt-3","codex").unwrap();
+        state.set_runtime_session_id("session-3","different-provider-thread").unwrap();
+        state.create_provider_turn("turn-3","session-3",1,None).unwrap();
+        let rows=state.execution_summaries(None).unwrap();
+        assert_eq!(rows[0].input_tokens,None);
+        assert_eq!(rows[0].usage_completeness,"partial");
     }
 
     #[test]
