@@ -517,6 +517,12 @@ impl CodexAdapter {
                 })?
                 .to_owned(),
         );
+        if self.terminal_turns.contains(&id) {
+            self.uncertain = true;
+            return Err(AdapterError::UnknownOutcome(
+                "turn/start returned an already terminal turn identity".into(),
+            ));
+        }
         self.active_turn = Some(id.clone());
         self.input_blocked = false;
         self.uncertain = false;
@@ -980,6 +986,12 @@ impl CodexAdapter {
                     raw: p.clone(),
                 })
             }
+            "account/rateLimits/updated" => Ok(RuntimeEvent::Metadata {
+                method: event.method,
+                thread_id: thread,
+                turn_id: turn,
+                raw: p.clone(),
+            }),
             // Known informational notifications from the audited 0.173.0 schema.
             "turn/diff/updated"
             | "turn/plan/updated"

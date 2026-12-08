@@ -1,6 +1,7 @@
 //! Repository-scoped durable execution records and Python-compatible exclusion.
 
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -9,7 +10,51 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 8;
+
+pub const MAX_LOG_EVENTS: i64 = 1000;
+pub const MAX_LOG_DETAIL_BYTES: usize = 2048;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ExecutionSummary {
+    pub task_id: String,
+    pub execution_id: String,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub wall_time_ms: i64,
+    pub validation_time_ms: Option<i64>,
+    pub attempt_id: Option<String>,
+    pub runtime_session_id: Option<String>,
+    pub provider_session_id: Option<String>,
+    pub provider_turn_id: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub cached_input_tokens: Option<i64>,
+    pub uncached_input_tokens: Option<i64>,
+    pub cache_hit_percent: Option<f64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub usage_completeness: String,
+    pub validation_status: Option<String>,
+    pub human_acceptance: Option<String>,
+    pub provenance: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ExecutionLogEvent {
+    pub id: i64,
+    pub execution_id: String,
+    pub task_id: String,
+    pub attempt_id: Option<String>,
+    pub runtime_session_id: Option<String>,
+    pub provider_session_id: Option<String>,
+    pub provider_turn_id: Option<String>,
+    pub created_at: i64,
+    pub phase: String,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
 
 #[derive(Debug)]
 pub enum StateError {
@@ -203,6 +248,28 @@ pub struct ValidationContext {
     pub spec_sha256: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryContext {
+    pub execution_id: String,
+    pub status: String,
+    pub project_root: String,
+    pub workspace_id: String,
+    pub workspace_path: String,
+    pub branch: String,
+    pub initial_head: String,
+    pub task_id: String,
+    pub task_revision_id: String,
+    pub spec_bytes: Vec<u8>,
+    pub policy_snapshot: String,
+    pub runtime_session_id: String,
+    pub provider_session_id: Option<String>,
+    pub attempt_id: String,
+    pub provider_turn_record_id: String,
+    pub provider_turn_id: Option<String>,
+    pub runtime_status: String,
+    pub turn_status: String,
+}
+
 pub struct RepositoryState {
     paths: RepositoryPaths,
     connection: Connection,
@@ -213,6 +280,25 @@ impl RepositoryState {
     pub fn open(repository: impl AsRef<Path>) -> Result<Self, StateError> {
         let common_dir = git_common_dir(repository.as_ref())?;
         Self::open_common_dir(common_dir)
+    }
+
+    /// Open an existing repository state database without creating directories or migrating it.
+    pub fn open_read_only(repository: impl AsRef<Path>) -> Result<Option<Self>, StateError> {
+        let common_dir = git_common_dir(repository.as_ref())?;
+        let state_dir = common_dir.join("orchestrator-task-state");
+        let database = state_dir.join("runtime.sqlite3");
+        if !database.is_file() {
+            return Ok(None);
+        }
+        let paths = RepositoryPaths {
+            common_dir,
+            state_dir,
+            database: database.clone(),
+            lock: database.parent().unwrap().join("runner.lock"),
+        };
+        let connection =
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Some(Self { paths, connection }))
     }
 
     /// Open against an already-resolved common directory; useful for deterministic isolated tests.
@@ -243,7 +329,49 @@ impl RepositoryState {
         &self.paths
     }
 
+    /// Import the legacy task.py database without ever opening it for writing.
+    pub fn import_legacy(&mut self, source: &Path) -> Result<LegacyImportSummary, StateError> {
+        import_legacy_rows(&mut self.connection, source)
+    }
+
+    pub fn legacy_imports(&self) -> Result<Vec<LegacyImportSummary>, StateError> {
+        let exists: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_imports')", [], |row| row.get(0))?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare("SELECT source_identity, source_sha256, row_digest, runs_count, turns_count, verified_count, orphan_turns, imported_at, rows_json FROM legacy_imports ORDER BY imported_at")?;
+        let rows = statement.query_map([], |row| {
+            let raw: String = row.get(8)?;
+            Ok((
+                LegacyImportSummary {
+                    source_identity: row.get(0)?,
+                    source_sha256: row.get(1)?,
+                    row_digest: row.get(2)?,
+                    runs: row.get(3)?,
+                    turns: row.get(4)?,
+                    verified: row.get(5)?,
+                    orphan_turns: row.get(6)?,
+                    imported_at: row.get(7)?,
+                    already_imported: true,
+                    rows: serde_json::Value::Null,
+                },
+                raw,
+            ))
+        })?;
+        rows.map(|row| {
+            let (mut summary, raw) = row?;
+            summary.rows =
+                serde_json::from_str(&raw).map_err(|error| StateError::Git(error.to_string()))?;
+            Ok(summary)
+        })
+        .collect()
+    }
+
     /// Acquire exactly the lock file and flock mode used by task.py. The file is never removed.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     pub fn try_lock(&self) -> Result<RepositoryLock, StateError> {
         RepositoryLock::try_acquire(&self.paths.lock)
     }
@@ -415,9 +543,184 @@ impl RepositoryState {
         last: &UsageSnapshot,
         cumulative: &UsageSnapshot,
     ) -> Result<(), StateError> {
-        self.connection.execute("UPDATE provider_turns SET last_input_tokens=?2,last_cached_input_tokens=?3,last_output_tokens=?4,last_reasoning_tokens=?5,last_total_tokens=?6,cumulative_input_tokens=?7,cumulative_cached_input_tokens=?8,cumulative_output_tokens=?9,cumulative_reasoning_tokens=?10,cumulative_total_tokens=?11,updated_at=?12 WHERE id=?1", params![id,last.input_tokens,last.cached_input_tokens,last.output_tokens,last.reasoning_tokens,last.total_tokens,cumulative.input_tokens,cumulative.cached_input_tokens,cumulative.output_tokens,cumulative.reasoning_tokens,cumulative.total_tokens,now_ms()?])?;
+        self.connection.execute("UPDATE provider_turns SET last_input_tokens=?2,last_cached_input_tokens=?3,last_output_tokens=?4,last_reasoning_tokens=?5,last_total_tokens=?6,cumulative_input_tokens=COALESCE(MAX(cumulative_input_tokens,?7),cumulative_input_tokens,?7),cumulative_cached_input_tokens=COALESCE(MAX(cumulative_cached_input_tokens,?8),cumulative_cached_input_tokens,?8),cumulative_output_tokens=COALESCE(MAX(cumulative_output_tokens,?9),cumulative_output_tokens,?9),cumulative_reasoning_tokens=COALESCE(MAX(cumulative_reasoning_tokens,?10),cumulative_reasoning_tokens,?10),cumulative_total_tokens=COALESCE(MAX(cumulative_total_tokens,?11),cumulative_total_tokens,?11),updated_at=?12 WHERE id=?1", params![id,last.input_tokens,last.cached_input_tokens,last.output_tokens,last.reasoning_tokens,last.total_tokens,cumulative.input_tokens,cumulative.cached_input_tokens,cumulative.output_tokens,cumulative.reasoning_tokens,cumulative.total_tokens,now_ms()?])?;
         ensure_updated("provider turn", self.connection.changes())?;
         Ok(())
+    }
+
+    /// Append sanitized progress metadata. A log failure is intentionally independent of state transitions.
+    pub fn record_event(
+        &mut self,
+        execution_id: &str,
+        phase: &str,
+        outcome: &str,
+        detail: Option<&str>,
+    ) -> Result<(), StateError> {
+        let detail = detail.map(redact_and_bound);
+        let inserted=self.connection.execute(
+            "INSERT INTO execution_events(execution_id,phase,outcome,detail,created_at,attempt_id,runtime_session_id,provider_session_id,provider_turn_id) SELECT ?1,?2,?3,?4,?5,(SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY a.ordinal DESC LIMIT 1),(SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1),(SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1) FROM executions e WHERE e.id=?1",
+            params![execution_id, phase, outcome, detail, now_ms()?],
+        )?;
+        ensure_updated("execution event", inserted as u64)?;
+        self.connection.execute(
+            "DELETE FROM execution_events WHERE execution_id=?1 AND id NOT IN (SELECT id FROM execution_events WHERE execution_id=?1 ORDER BY id DESC LIMIT ?2)",
+            params![execution_id, MAX_LOG_EVENTS],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_events(
+        &self,
+        execution_id: Option<&str>,
+        task_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ExecutionLogEvent>, StateError> {
+        let mut statement = self.connection.prepare("SELECT ev.id,ev.execution_id,tr.task_id,ev.attempt_id,ev.runtime_session_id,ev.provider_session_id,ev.provider_turn_id,ev.created_at,ev.phase,ev.outcome,ev.detail FROM execution_events ev JOIN executions e ON e.id=ev.execution_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR ev.execution_id=?1) AND (?2 IS NULL OR tr.task_id=?2) ORDER BY ev.id DESC LIMIT ?3")?;
+        let rows = statement.query_map(
+            params![execution_id, task_id, limit.clamp(1, MAX_LOG_EVENTS)],
+            |row| {
+                Ok(ExecutionLogEvent {
+                    id: row.get(0)?,
+                    execution_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    attempt_id: row.get(3)?,
+                    runtime_session_id: row.get(4)?,
+                    provider_session_id: row.get(5)?,
+                    provider_turn_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    phase: row.get(8)?,
+                    outcome: row.get(9)?,
+                    detail: row.get(10)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StateError::Sql)
+    }
+
+    pub fn execution_summaries(
+        &self,
+        task_id: Option<&str>,
+    ) -> Result<Vec<ExecutionSummary>, StateError> {
+        let sql = "SELECT tr.task_id,e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,e.created_at,e.updated_at,COALESCE((SELECT MAX(rs.updated_at)-MIN(rs.created_at) FROM runtime_sessions rs WHERE rs.execution_id=e.id),e.updated_at-e.created_at), NULL, (SELECT a.id FROM attempts a WHERE a.execution_id=e.id ORDER BY ordinal DESC LIMIT 1), (SELECT rs.id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT rs.provider_session_id FROM runtime_sessions rs WHERE rs.execution_id=e.id ORDER BY rs.created_at DESC LIMIT 1), (SELECT pt.provider_turn_id FROM provider_turns pt JOIN runtime_sessions rs ON rs.id=pt.runtime_session_id JOIN attempts a ON a.id=rs.attempt_id WHERE rs.execution_id=e.id ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1), NULL, NULL, NULL, NULL, NULL, CASE WHEN e.status='validated' THEN 'passed' WHEN e.status='validation_failed' THEN 'failed' END,NULL,'native' FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE (?1 IS NULL OR tr.task_id=?1) ORDER BY e.created_at";
+        let sql = self.abandonment_aware_sql(sql)?;
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map([task_id], |r| {
+            Ok(ExecutionSummary {
+                task_id: r.get(0)?,
+                execution_id: r.get(1)?,
+                status: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+                wall_time_ms: r.get(5)?,
+                validation_time_ms: r.get(6)?,
+                attempt_id: r.get(7)?,
+                runtime_session_id: r.get(8)?,
+                provider_session_id: r.get(9)?,
+                provider_turn_id: r.get(10)?,
+                input_tokens: r.get(11)?,
+                cached_input_tokens: r.get(12)?,
+                uncached_input_tokens: None,
+                cache_hit_percent: None,
+                output_tokens: r.get(13)?,
+                reasoning_tokens: r.get(14)?,
+                total_tokens: r.get(15)?,
+                usage_completeness: "partial".into(),
+                validation_status: r.get(16)?,
+                human_acceptance: r.get(17)?,
+                provenance: r.get(18)?,
+            })
+        })?;
+        let mut rows = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::Sql)?;
+        for row in &mut rows {
+            let usage = self.aggregate_usage(&row.execution_id)?;
+            row.input_tokens = usage.input_tokens;
+            row.cached_input_tokens = usage.cached_input_tokens;
+            row.output_tokens = usage.output_tokens;
+            row.reasoning_tokens = usage.reasoning_tokens;
+            row.total_tokens = usage.total_tokens;
+            row.uncached_input_tokens = row
+                .input_tokens
+                .zip(row.cached_input_tokens)
+                .map(|(input, cached)| input.saturating_sub(cached).max(0));
+            row.cache_hit_percent = row
+                .input_tokens
+                .zip(row.cached_input_tokens)
+                .filter(|(input, _)| *input > 0)
+                .map(|(input, cached)| (cached as f64 * 100.0) / input as f64);
+            row.usage_completeness = if [
+                row.input_tokens,
+                row.cached_input_tokens,
+                row.output_tokens,
+                row.reasoning_tokens,
+                row.total_tokens,
+            ]
+            .iter()
+            .all(Option::is_some)
+            {
+                "complete"
+            } else {
+                "partial"
+            }
+            .into();
+            row.validation_time_ms = self.validation_duration_ms(&row.execution_id)?;
+        }
+        Ok(rows)
+    }
+
+    fn abandonment_aware_sql(&self, sql: &str) -> Result<String, StateError> {
+        let exists:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='abandoned_executions')",[],|r|r.get(0))?;
+        Ok(if exists {
+            sql.to_owned()
+        } else {
+            sql.replace("CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END","e.status")
+        })
+    }
+
+    fn aggregate_usage(&self, execution_id: &str) -> Result<UsageSnapshot, StateError> {
+        // Rank within a provider thread across local attempts; unknown identities
+        // remain distinct. A missing latest observation prevents a complete total.
+        let mut statement=self.connection.prepare("WITH ranked AS (SELECT pt.cumulative_input_tokens i,pt.cumulative_cached_input_tokens c,pt.cumulative_output_tokens o,pt.cumulative_reasoning_tokens r,pt.cumulative_total_tokens t,ROW_NUMBER() OVER (PARTITION BY rs.provider,rs.provider_session_id IS NULL,COALESCE(rs.provider_session_id,rs.id) ORDER BY a.ordinal DESC,pt.ordinal DESC,pt.id DESC) n FROM runtime_sessions rs JOIN attempts a ON a.id=rs.attempt_id LEFT JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE rs.execution_id=?1) SELECT CASE WHEN COUNT(*)=COUNT(i) THEN SUM(i) END,CASE WHEN COUNT(*)=COUNT(c) THEN SUM(c) END,CASE WHEN COUNT(*)=COUNT(o) THEN SUM(o) END,CASE WHEN COUNT(*)=COUNT(r) THEN SUM(r) END,CASE WHEN COUNT(*)=COUNT(t) THEN SUM(t) END FROM ranked WHERE n=1")?;
+        let usage = statement.query_row([execution_id], |r| {
+            Ok(UsageSnapshot {
+                input_tokens: r.get(0)?,
+                cached_input_tokens: r.get(1)?,
+                output_tokens: r.get(2)?,
+                reasoning_tokens: r.get(3)?,
+                total_tokens: r.get(4)?,
+            })
+        })?;
+        Ok(usage)
+    }
+
+    fn validation_duration_ms(&self, execution_id: &str) -> Result<Option<i64>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT evidence FROM validation_evidence WHERE execution_id=?1")?;
+        let evidence = statement.query_map([execution_id], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut total = 0_i64;
+        let mut found = false;
+        for blob in evidence {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&blob?) else {
+                continue;
+            };
+            for phase in ["candidate_commands", "committed_commands"] {
+                if let Some(commands) = value.get(phase).and_then(serde_json::Value::as_array) {
+                    for command in commands {
+                        if let Some(ms) = command
+                            .get("duration_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|ms| i64::try_from(ms).ok())
+                        {
+                            total = total.saturating_add(ms);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found.then_some(total))
     }
 
     pub fn transition_provider_turn(
@@ -459,8 +762,10 @@ impl RepositoryState {
             )
             .optional()?;
         if let Some(exit_code) = record.exit_code
-            && current.as_deref().and_then(ExecutionStatus::parse)
-                != Some(ExecutionStatus::AgentSucceeded)
+            && !matches!(
+                current.as_deref().and_then(ExecutionStatus::parse),
+                Some(ExecutionStatus::AgentSucceeded | ExecutionStatus::ValidationFailed)
+            )
         {
             return Err(StateError::InvalidTransition {
                 entity: "execution",
@@ -485,6 +790,9 @@ impl RepositoryState {
                 params![record.execution_id, status, now_ms()?],
             )?;
         }
+        if record.exit_code == Some(0) {
+            tx.execute("INSERT INTO publication(branch,head,status) SELECT w.branch,?2,'pending' FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE e.id=?1 AND w.branch LIKE 'batch/%' ON CONFLICT(branch) DO UPDATE SET head=excluded.head,status='pending',detail=NULL",params![record.execution_id,record.code_head])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -493,23 +801,25 @@ impl RepositoryState {
         &self,
         execution_id: &str,
     ) -> Result<Option<ValidationContext>, StateError> {
-        let context = self.connection.query_row(
-            "SELECT e.id,e.status,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1",
-            [execution_id],
-            |row| Ok(ValidationContext {
-                execution_id: row.get(0)?,
-                status: row.get(1)?,
-                project_root: row.get(2)?,
-                workspace_id: row.get(3)?,
-                workspace_path: row.get(4)?,
-                branch: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                initial_head: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                task_id: row.get(7)?,
-                task_revision_id: row.get(8)?,
-                spec_sha256: row.get(9)?,
-                policy_snapshot: row.get(10)?,
-            }),
-        ).optional()?;
+        let sql=self.abandonment_aware_sql("SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,w.branch,e.code_head,tr.task_id,tr.id,tr.revision,e.policy_snapshot FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE e.id=?1")?;
+        let context = self
+            .connection
+            .query_row(&sql, [execution_id], |row| {
+                Ok(ValidationContext {
+                    execution_id: row.get(0)?,
+                    status: row.get(1)?,
+                    project_root: row.get(2)?,
+                    workspace_id: row.get(3)?,
+                    workspace_path: row.get(4)?,
+                    branch: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    initial_head: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    task_id: row.get(7)?,
+                    task_revision_id: row.get(8)?,
+                    spec_sha256: row.get(9)?,
+                    policy_snapshot: row.get(10)?,
+                })
+            })
+            .optional()?;
         Ok(context)
     }
 
@@ -535,6 +845,11 @@ impl RepositoryState {
             "provider_turns",
             "validation_evidence",
             "validation_failures",
+            "validation_failure_history",
+            "historical_evidence",
+            "publication",
+            "abandoned_executions",
+            "execution_events",
         ];
         if !TABLES.contains(&table) {
             return Err(StateError::Git("unsupported state table".into()));
@@ -565,7 +880,7 @@ impl RepositoryState {
         workspace_path: &Path,
     ) -> Result<bool, StateError> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE (w.id=?1 OR w.path=?2) AND e.status IN ('running','unknown','agent_succeeded','validation_failed'))",
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN workspaces w ON w.id=e.workspace_id WHERE (w.id=?1 OR w.path=?2) AND e.status IN ('running','unknown','agent_succeeded','validation_failed','interrupted','queued') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id))",
             params![workspace_id, workspace_path.to_string_lossy().as_ref()],
             |row| row.get(0),
         )?)
@@ -613,16 +928,22 @@ impl RepositoryState {
             [execution_id],
             |row| row.get(0),
         )?;
-        transition(
-            "execution",
-            Some(status),
-            "validation_failed",
-            ExecutionStatus::parse,
-            ExecutionStatus::permits,
-        )?;
+        if status != "validation_failed" {
+            transition(
+                "execution",
+                Some(status),
+                "validation_failed",
+                ExecutionStatus::parse,
+                ExecutionStatus::permits,
+            )?;
+        }
         let now = now_ms()?;
         tx.execute(
-            "INSERT INTO validation_failures(execution_id,evidence,created_at) VALUES (?1,?2,?3)",
+            "INSERT INTO validation_failure_history(execution_id,evidence,created_at) VALUES (?1,?2,?3)",
+            params![execution_id, evidence, now],
+        )?;
+        tx.execute(
+            "INSERT INTO validation_failures(execution_id,evidence,created_at) VALUES (?1,?2,?3) ON CONFLICT(execution_id) DO NOTHING",
             params![execution_id, evidence, now],
         )?;
         tx.execute(
@@ -635,11 +956,418 @@ impl RepositoryState {
 
     pub fn has_unresolved_task_execution(&self, task_id: &str) -> Result<bool, StateError> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown'))",
+            "SELECT EXISTS(SELECT 1 FROM executions e JOIN task_revisions r ON r.id=e.task_revision_id WHERE r.task_id=?1 AND e.status IN ('running','unknown') AND NOT EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id))",
             [task_id],
             |row| row.get(0),
         )?)
     }
+
+    /// Persist the whole attempt reservation before any side-effecting provider request.
+    pub(crate) fn begin_recovery_attempt(
+        &mut self,
+        context: &RecoveryContext,
+        attempt: &str,
+        session: &str,
+        turn: &str,
+        digest: &str,
+        mode: &str,
+    ) -> Result<(), StateError> {
+        let tx = self.connection.transaction()?;
+        let current:String=tx.query_row("SELECT status FROM executions WHERE id=?1 AND id NOT IN (SELECT execution_id FROM abandoned_executions)",[&context.execution_id],|r|r.get(0))?;
+        if current != context.status
+            || !matches!(
+                current.as_str(),
+                "agent_failed" | "interrupted" | "agent_succeeded" | "validation_failed"
+            )
+        {
+            return Err(StateError::Git(
+                "execution is not eligible for explicit continuation".into(),
+            ));
+        }
+        let now = now_ms()?;
+        let ordinal: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(ordinal),0)+1 FROM attempts WHERE execution_id=?1",
+            [&context.execution_id],
+            |r| r.get(0),
+        )?;
+        let mut policy: serde_json::Value = serde_json::from_str(&context.policy_snapshot)
+            .map_err(|e| StateError::Git(e.to_string()))?;
+        if let Some(obj) = policy.as_object_mut() {
+            obj.remove("candidate_sha256");
+        }
+        tx.execute(
+            "UPDATE executions SET status='running',policy_snapshot=?2,updated_at=?3 WHERE id=?1",
+            params![context.execution_id, policy.to_string(), now],
+        )?;
+        tx.execute("INSERT INTO attempts(id,execution_id,ordinal,status,created_at,updated_at) VALUES (?1,?2,?3,'running',?4,?4)",params![attempt,context.execution_id,ordinal,now])?;
+        tx.execute("INSERT INTO runtime_sessions(id,execution_id,attempt_id,provider,status,created_at,updated_at) VALUES (?1,?2,?3,'codex-app-server','running',?4,?4)",params![session,context.execution_id,attempt,now])?;
+        tx.execute("INSERT INTO provider_turns(id,runtime_session_id,ordinal,status,created_at,updated_at) VALUES (?1,?2,1,'running',?3,?3)",params![turn,session,now])?;
+        let evidence=serde_json::json!({"prior_session":context.provider_session_id,"prior_turn":context.provider_turn_id,"reviewed_candidate_sha256":digest,"mode":mode}).to_string();
+        tx.execute("INSERT INTO reconciliation_events(id,execution_id,action,provenance,created_at) VALUES (?1,?2,?3,?4,?5)",params![attempt,context.execution_id,mode,evidence.as_bytes(),now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn abandon(
+        &mut self,
+        context: &RecoveryContext,
+        reason: &str,
+    ) -> Result<(), StateError> {
+        if reason.trim().is_empty()
+            || !matches!(
+                context.status.as_str(),
+                "agent_failed" | "interrupted" | "agent_succeeded" | "validation_failed"
+            )
+            || !matches!(
+                context.turn_status.as_str(),
+                "completed" | "failed" | "interrupted"
+            )
+        {
+            return Err(StateError::Git(
+                "abandon requires a known terminal turn and owner reason".into(),
+            ));
+        }
+        self.connection.execute(
+            "INSERT INTO abandoned_executions(execution_id,reason,created_at) VALUES (?1,?2,?3)",
+            params![context.execution_id, reason, now_ms()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn recovery_context(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<RecoveryContext>, StateError> {
+        let sql=self.abandonment_aware_sql("SELECT e.id,CASE WHEN EXISTS(SELECT 1 FROM abandoned_executions x WHERE x.execution_id=e.id) THEN 'abandoned' ELSE e.status END,p.root_path,w.id,w.path,COALESCE(w.branch,''),COALESCE(e.code_head,''),tr.task_id,tr.id,tr.spec_bytes,e.policy_snapshot,rs.id,rs.provider_session_id,a.id,pt.id,pt.provider_turn_id,rs.status,pt.status FROM executions e JOIN workspaces w ON w.id=e.workspace_id JOIN projects p ON p.id=w.project_id JOIN task_revisions tr ON tr.id=e.task_revision_id JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1")?;
+        Ok(self
+            .connection
+            .query_row(&sql, [execution_id], |row| {
+                Ok(RecoveryContext {
+                    execution_id: row.get(0)?,
+                    status: row.get(1)?,
+                    project_root: row.get(2)?,
+                    workspace_id: row.get(3)?,
+                    workspace_path: row.get(4)?,
+                    branch: row.get(5)?,
+                    initial_head: row.get(6)?,
+                    task_id: row.get(7)?,
+                    task_revision_id: row.get(8)?,
+                    spec_bytes: row.get(9)?,
+                    policy_snapshot: row.get(10)?,
+                    runtime_session_id: row.get(11)?,
+                    provider_session_id: row.get(12)?,
+                    attempt_id: row.get(13)?,
+                    provider_turn_record_id: row.get(14)?,
+                    provider_turn_id: row.get(15)?,
+                    runtime_status: row.get(16)?,
+                    turn_status: row.get(17)?,
+                })
+            })
+            .optional()?)
+    }
+
+    pub fn task_execution_ids(&self, task_id: &str) -> Result<Vec<String>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT e.id FROM executions e JOIN task_revisions tr ON tr.id=e.task_revision_id WHERE tr.task_id=?1 ORDER BY e.created_at,e.id",
+        )?;
+        let rows = statement.query_map([task_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    /// Reconcile one exact stored turn from non-model provider history. A completed turn becomes
+    /// agent_succeeded only when the caller supplied a digest after explicit candidate review.
+    pub fn reconcile_terminal(
+        &mut self,
+        context: &RecoveryContext,
+        provider_status: &str,
+        candidate_digest: Option<&str>,
+        provenance: &[u8],
+    ) -> Result<(), StateError> {
+        if !matches!(provider_status, "completed" | "failed" | "interrupted") {
+            return Err(StateError::Git(
+                "provider history has no recognized terminal status".into(),
+            ));
+        }
+        let tx = self.connection.transaction()?;
+        let current: (String, String, String, String, String, String, Option<String>, String) = tx.query_row(
+            "SELECT e.status,rs.id,rs.status,a.id,a.status,pt.id,pt.provider_turn_id,pt.status FROM executions e JOIN runtime_sessions rs ON rs.execution_id=e.id JOIN attempts a ON a.id=rs.attempt_id JOIN provider_turns pt ON pt.runtime_session_id=rs.id WHERE e.id=?1 ORDER BY a.ordinal DESC,pt.ordinal DESC LIMIT 1",
+            [&context.execution_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
+        )?;
+        let (execution_status, attempt_status) = match provider_status {
+            "completed" if candidate_digest.is_some() => ("agent_succeeded", "succeeded"),
+            "completed" => ("unknown", "unknown"),
+            "failed" => ("agent_failed", "failed"),
+            "interrupted" => ("interrupted", "interrupted"),
+            _ => unreachable!(),
+        };
+        let session_status_matches =
+            current.2 == "running" || current.2 == "unknown" || current.2 == provider_status;
+        let turn_status_matches =
+            current.7 == "running" || current.7 == "unknown" || current.7 == provider_status;
+        let attempt_status_matches =
+            current.4 == "running" || current.4 == "unknown" || current.4 == attempt_status;
+        if current.1 != context.runtime_session_id
+            || current.3 != context.attempt_id
+            || current.5 != context.provider_turn_record_id
+            || current.6 != context.provider_turn_id
+            || !matches!(current.0.as_str(), "running" | "unknown")
+            || !session_status_matches
+            || !turn_status_matches
+            || !attempt_status_matches
+        {
+            return Err(StateError::Git(
+                "stored execution lineage changed or is not recoverable".into(),
+            ));
+        }
+        let now = now_ms()?;
+        tx.execute(
+            "UPDATE provider_turns SET status=?2,updated_at=?3 WHERE id=?1",
+            params![context.provider_turn_record_id, provider_status, now],
+        )?;
+        tx.execute(
+            "UPDATE runtime_sessions SET status=?2,updated_at=?3 WHERE id=?1",
+            params![context.runtime_session_id, provider_status, now],
+        )?;
+        tx.execute(
+            "UPDATE attempts SET status=?2,updated_at=?3 WHERE id=?1",
+            params![context.attempt_id, attempt_status, now],
+        )?;
+        if let Some(digest) = candidate_digest {
+            let mut policy: serde_json::Value = serde_json::from_str(&context.policy_snapshot)
+                .map_err(|error| StateError::Git(error.to_string()))?;
+            policy["candidate_sha256"] = serde_json::json!(digest);
+            tx.execute(
+                "UPDATE executions SET status=?2,policy_snapshot=?3,updated_at=?4 WHERE id=?1",
+                params![
+                    context.execution_id,
+                    execution_status,
+                    policy.to_string(),
+                    now
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE executions SET status=?2,updated_at=?3 WHERE id=?1",
+                params![context.execution_id, execution_status, now],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO reconciliation_events(id,execution_id,action,provenance,created_at) VALUES (?1,?2,'terminal-history',?3,?4)",
+            params![format!("reconcile-{now}"), context.execution_id, provenance, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_reconciliation_rejection(
+        &mut self,
+        execution_id: &str,
+        provenance: &[u8],
+    ) -> Result<(), StateError> {
+        let now = now_ms()?;
+        self.connection.execute(
+            "INSERT INTO reconciliation_events(id,execution_id,action,provenance,created_at) VALUES (?1,?2,'rejected',?3,?4)",
+            params![format!("reconcile-{now}"), execution_id, provenance, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn reconciliation_event_count(&self) -> Result<i64, StateError> {
+        Ok(self
+            .connection
+            .query_row("SELECT count(*) FROM reconciliation_events", [], |row| {
+                row.get(0)
+            })?)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LegacyImportSummary {
+    pub source_identity: String,
+    pub source_sha256: String,
+    pub row_digest: String,
+    pub runs: i64,
+    pub turns: i64,
+    pub verified: i64,
+    pub orphan_turns: i64,
+    pub imported_at: i64,
+    pub already_imported: bool,
+    pub rows: serde_json::Value,
+}
+
+fn import_legacy_rows(
+    destination: &mut Connection,
+    source: &Path,
+) -> Result<LegacyImportSummary, StateError> {
+    use rusqlite::{OpenFlags, types::ValueRef};
+    let source = source.canonicalize()?;
+    let bytes = fs::read(&source)?;
+    let source_sha256 = format!("{:x}", Sha256::digest(bytes));
+    let source_identity = source.to_string_lossy().into_owned();
+    let legacy = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let required = [
+        (
+            "runs",
+            [
+                "id",
+                "task",
+                "worktree",
+                "branch",
+                "model",
+                "effort",
+                "mode",
+                "started",
+                "ended",
+                "session",
+                "result",
+                "exit_code",
+                "validation_seconds",
+                "head",
+                "pr",
+            ]
+            .as_slice(),
+        ),
+        (
+            "turns",
+            [
+                "run_id",
+                "ordinal",
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            ]
+            .as_slice(),
+        ),
+        (
+            "verified",
+            ["task", "head", "worktree", "verified_at"].as_slice(),
+        ),
+    ];
+    for (table, required_columns) in required {
+        let mut statement = legacy.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let expected: std::collections::BTreeSet<&str> = required_columns.iter().copied().collect();
+        if names
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            != expected
+        {
+            return Err(StateError::Git(format!(
+                "legacy database schema mismatch in {table}; columns differ from the supported task.py schema"
+            )));
+        }
+    }
+    fn read_table(
+        connection: &Connection,
+        table: &str,
+    ) -> Result<Vec<serde_json::Value>, StateError> {
+        let order = match table {
+            "runs" => "id",
+            "turns" => "run_id,ordinal",
+            "verified" => "task,head",
+            _ => return Err(StateError::Git("unexpected legacy table".into())),
+        };
+        let mut statement =
+            connection.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
+        let names: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut value = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                let json = match row.get_ref(index)? {
+                    ValueRef::Null => serde_json::Value::Null,
+                    ValueRef::Integer(v) => v.into(),
+                    ValueRef::Real(v) => serde_json::Number::from_f64(v)
+                        .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                    ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned().into(),
+                    ValueRef::Blob(v) => serde_json::Value::Array(
+                        v.iter()
+                            .map(|byte| serde_json::Value::from(*byte))
+                            .collect(),
+                    ),
+                };
+                value.insert(name.clone(), json);
+            }
+            result.push(serde_json::Value::Object(value));
+        }
+        Ok(result)
+    }
+    let runs = read_table(&legacy, "runs")?;
+    let turns = read_table(&legacy, "turns")?;
+    let verified = read_table(&legacy, "verified")?;
+    let run_ids: std::collections::BTreeSet<i64> = runs
+        .iter()
+        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_i64))
+        .collect();
+    let orphan_turns = turns
+        .iter()
+        .filter(|row| {
+            row.get("run_id")
+                .and_then(serde_json::Value::as_i64)
+                .is_none_or(|id| !run_ids.contains(&id))
+        })
+        .count() as i64;
+    let rows = serde_json::json!({"runs": runs, "turns": turns, "verified": verified});
+    let rows_json =
+        serde_json::to_string(&rows).map_err(|error| StateError::Git(error.to_string()))?;
+    let row_digest = format!("{:x}", Sha256::digest(rows_json.as_bytes()));
+    let tx = destination.transaction()?;
+    if let Some((existing_hash, existing_digest)) = tx
+        .query_row(
+            "SELECT source_sha256, row_digest FROM legacy_imports WHERE source_identity=?1",
+            [&source_identity],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        if existing_hash != source_sha256 || existing_digest != row_digest {
+            return Err(StateError::Git(
+                "legacy source changed after import; refusing conflicting re-import".into(),
+            ));
+        }
+        let mut summary = tx.query_row("SELECT source_identity, source_sha256, row_digest, runs_count, turns_count, verified_count, orphan_turns, imported_at FROM legacy_imports WHERE source_identity=?1", [&source_identity], |row| Ok(LegacyImportSummary { source_identity: row.get(0)?, source_sha256: row.get(1)?, row_digest: row.get(2)?, runs: row.get(3)?, turns: row.get(4)?, verified: row.get(5)?, orphan_turns: row.get(6)?, imported_at: row.get(7)?, already_imported: true, rows: rows.clone() }))?;
+        summary.already_imported = true;
+        tx.commit()?;
+        return Ok(summary);
+    }
+    let duplicate: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE row_digest=?1)",
+        [&row_digest],
+        |r| r.get(0),
+    )?;
+    if duplicate {
+        return Err(StateError::Git(
+            "identical legacy rows already imported from another source; refusing duplicate usage"
+                .into(),
+        ));
+    }
+    let imported_at = now_ms()?;
+    let summary = LegacyImportSummary {
+        source_identity: source_identity.clone(),
+        source_sha256: source_sha256.clone(),
+        row_digest: row_digest.clone(),
+        runs: runs.len() as i64,
+        turns: turns.len() as i64,
+        verified: verified.len() as i64,
+        orphan_turns,
+        imported_at,
+        already_imported: false,
+        rows,
+    };
+    tx.execute("INSERT INTO legacy_imports(source_identity,source_sha256,row_digest,rows_json,runs_count,turns_count,verified_count,orphan_turns,imported_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![source_identity, source_sha256, row_digest, rows_json, summary.runs, summary.turns, summary.verified, orphan_turns, imported_at])?;
+    tx.commit()?;
+    Ok(summary)
 }
 
 fn transition<T: Copy>(
@@ -718,7 +1446,7 @@ fn transition_row<T: Copy>(
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), StateError> {
-    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let mut version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(StateError::Git(format!(
             "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
@@ -729,13 +1457,55 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         tx.execute_batch(SCHEMA_V1)?;
         tx.pragma_update(None, "user_version", 1)?;
         tx.commit()?;
+        version = 1;
     }
     if version < 2 {
         let tx = connection.transaction()?;
         tx.execute_batch(
             "CREATE TABLE validation_failures(execution_id TEXT PRIMARY KEY REFERENCES executions(id), evidence BLOB NOT NULL, created_at INTEGER NOT NULL);",
         )?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+        version = 2;
+    }
+    if version < 3 {
+        let tx = connection.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE reconciliation_events(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id), action TEXT NOT NULL, provenance BLOB NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX reconciliation_events_execution ON reconciliation_events(execution_id, created_at);",
+        )?;
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
+        version = 3;
+    }
+    if version < 4 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("CREATE TABLE execution_events(id INTEGER PRIMARY KEY AUTOINCREMENT,execution_id TEXT NOT NULL REFERENCES executions(id),phase TEXT NOT NULL,outcome TEXT NOT NULL,detail TEXT,created_at INTEGER NOT NULL); CREATE INDEX execution_events_execution ON execution_events(execution_id,id);")?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+        version = 4;
+    }
+    if version < 5 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("ALTER TABLE execution_events ADD COLUMN attempt_id TEXT; ALTER TABLE execution_events ADD COLUMN runtime_session_id TEXT; ALTER TABLE execution_events ADD COLUMN provider_session_id TEXT; ALTER TABLE execution_events ADD COLUMN provider_turn_id TEXT;")?;
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("CREATE TABLE legacy_imports(source_identity TEXT PRIMARY KEY,source_sha256 TEXT NOT NULL,row_digest TEXT NOT NULL,rows_json TEXT NOT NULL,runs_count INTEGER NOT NULL,turns_count INTEGER NOT NULL,verified_count INTEGER NOT NULL,orphan_turns INTEGER NOT NULL,imported_at INTEGER NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+    if version < 7 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("CREATE TABLE historical_evidence(task_id TEXT NOT NULL,code_head TEXT NOT NULL,policy_revision TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(task_id,code_head,policy_revision)); CREATE TABLE publication(branch TEXT PRIMARY KEY,head TEXT NOT NULL,status TEXT NOT NULL,detail TEXT); CREATE TABLE commit_intents(execution_id TEXT PRIMARY KEY REFERENCES executions(id),parent TEXT NOT NULL,tree TEXT NOT NULL); CREATE TABLE validation_failure_history(id INTEGER PRIMARY KEY AUTOINCREMENT,execution_id TEXT NOT NULL REFERENCES executions(id),evidence BLOB NOT NULL,created_at INTEGER NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if version < 8 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("ALTER TABLE commit_intents ADD COLUMN evidence TEXT; CREATE TABLE abandoned_executions(execution_id TEXT PRIMARY KEY REFERENCES executions(id),reason TEXT NOT NULL,created_at INTEGER NOT NULL);")?;
+        tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
     }
     Ok(())
@@ -779,6 +1549,43 @@ fn now_ms() -> Result<i64, StateError> {
         .map_err(|e| StateError::Git(e.to_string()))?
         .as_millis();
     i64::try_from(millis).map_err(|e| StateError::Git(e.to_string()))
+}
+
+fn redact_and_bound(input: &str) -> String {
+    let mut output = String::new();
+    for (index, line) in input.lines().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        let lower = line.to_ascii_lowercase();
+        if [
+            "authorization",
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "password",
+            "secret",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
+            output.push_str("[REDACTED]");
+        } else {
+            output.push_str(line);
+        }
+        if output.len() >= MAX_LOG_DETAIL_BYTES {
+            let marker = "...[truncated]";
+            let mut end = MAX_LOG_DETAIL_BYTES - marker.len();
+            while !output.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.truncate(end);
+            output.push_str(marker);
+            break;
+        }
+    }
+    output
 }
 
 pub struct RepositoryLock {
@@ -923,6 +1730,120 @@ mod tests {
     }
 
     #[test]
+    fn read_only_open_does_not_create_state_for_empty_repository() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "orchestrator-readonly-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(RepositoryState::open_read_only(&root).unwrap().is_none());
+        assert!(!root.join(".git/orchestrator-task-state").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_event_history_redacts_secrets_and_summaries_keep_missing_usage_null() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        let truncated = redact_and_bound(&"é".repeat(MAX_LOG_DETAIL_BYTES));
+        assert!(truncated.ends_with("...[truncated]"));
+        assert!(truncated.len() <= MAX_LOG_DETAIL_BYTES);
+        for index in 0..(MAX_LOG_EVENTS + 2) {
+            fixture
+                .state
+                .record_event(
+                    "execution-1",
+                    "runtime",
+                    "progress",
+                    Some("Authorization: Bearer abc"),
+                )
+                .unwrap();
+            if index == 0 {
+                fixture
+                    .state
+                    .record_event("execution-1", "runtime", "ok", Some("safe detail"))
+                    .unwrap();
+            }
+        }
+        let logs = fixture
+            .state
+            .recent_events(Some("execution-1"), None, MAX_LOG_EVENTS)
+            .unwrap();
+        assert_eq!(logs.len() as i64, MAX_LOG_EVENTS);
+        assert!(
+            logs.iter()
+                .all(|event| event.detail.as_deref() != Some("Authorization: Bearer abc"))
+        );
+        assert!(
+            logs.iter()
+                .any(|event| event.detail.as_deref() == Some("[REDACTED]"))
+        );
+        let rows = fixture.state.execution_summaries(Some("B1-0002")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input_tokens, None);
+        assert_eq!(rows[0].total_tokens, None);
+        assert_eq!(rows[0].human_acceptance, None);
+    }
+
+    #[test]
+    fn cumulative_usage_deduplicates_resumed_provider_threads_and_refuses_partial_totals() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        let state = &mut fixture.state;
+        let snapshot = |input| UsageSnapshot {
+            input_tokens: Some(input),
+            cached_input_tokens: Some(input / 2),
+            output_tokens: Some(2),
+            reasoning_tokens: Some(0),
+            total_tokens: Some(input + 2),
+        };
+        state
+            .record_turn_usage("turn-1", &snapshot(100), &snapshot(100))
+            .unwrap();
+        state.create_attempt("attempt-2", "execution-1", 2).unwrap();
+        state
+            .create_runtime_session("session-2", "execution-1", "attempt-2", "codex")
+            .unwrap();
+        state
+            .set_runtime_session_id("session-2", "provider-session-real-id")
+            .unwrap();
+        state
+            .create_provider_turn("turn-2", "session-2", 1, Some("provider-turn-next"))
+            .unwrap();
+        state
+            .record_turn_usage("turn-2", &snapshot(50), &snapshot(150))
+            .unwrap();
+        let rows = state.execution_summaries(None).unwrap();
+        assert_eq!(rows[0].input_tokens, Some(150));
+        assert_eq!(rows[0].usage_completeness, "complete");
+        state.create_attempt("attempt-3", "execution-1", 3).unwrap();
+        state
+            .create_runtime_session("session-3", "execution-1", "attempt-3", "codex")
+            .unwrap();
+        state
+            .set_runtime_session_id("session-3", "different-provider-thread")
+            .unwrap();
+        state
+            .create_provider_turn("turn-3", "session-3", 1, None)
+            .unwrap();
+        let rows = state.execution_summaries(None).unwrap();
+        assert_eq!(rows[0].input_tokens, None);
+        assert_eq!(rows[0].usage_completeness, "partial");
+    }
+
+    #[test]
     fn linked_records_survive_reopen_and_usage_is_nullable_and_separate() {
         let mut fixture = Fixture::new();
         fixture.record_chain();
@@ -938,6 +1859,21 @@ mod tests {
                 &UsageSnapshot {
                     input_tokens: Some(21),
                     total_tokens: Some(23),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fixture
+            .state
+            .record_turn_usage(
+                "turn-1",
+                &UsageSnapshot {
+                    input_tokens: Some(9),
+                    ..Default::default()
+                },
+                &UsageSnapshot {
+                    input_tokens: Some(19),
+                    total_tokens: Some(20),
                     ..Default::default()
                 },
             )
@@ -973,7 +1909,7 @@ mod tests {
         assert_eq!(reopened.count("provider_turns").unwrap(), 1);
         let conn = Connection::open(db_path).unwrap();
         let usage: (Option<i64>, Option<i64>, Option<i64>) = conn.query_row("SELECT last_input_tokens,cumulative_input_tokens,last_output_tokens FROM provider_turns WHERE id='turn-1'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-        assert_eq!(usage, (Some(11), Some(21), None));
+        assert_eq!(usage, (Some(9), Some(21), None));
     }
 
     #[test]
@@ -1088,6 +2024,64 @@ mod tests {
             fixture.state.execution_status("execution-1").unwrap(),
             Some(ExecutionStatus::Running)
         );
+    }
+
+    #[test]
+    fn reconciliation_binds_terminal_history_and_requires_candidate_review_for_success() {
+        let mut fixture = Fixture::new();
+        fixture.record_chain();
+        fixture
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        let context = fixture
+            .state
+            .recovery_context("execution-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            context.provider_session_id.as_deref(),
+            Some("provider-session-real-id")
+        );
+        assert_eq!(
+            context.provider_turn_id.as_deref(),
+            Some("provider-turn-real-id")
+        );
+        fixture
+            .state
+            .reconcile_terminal(&context, "completed", None, b"provider-history")
+            .unwrap();
+        assert_eq!(
+            fixture.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::Unknown)
+        );
+        assert_eq!(fixture.state.reconciliation_event_count().unwrap(), 1);
+
+        let mut reviewed = Fixture::new();
+        reviewed.record_chain();
+        reviewed
+            .state
+            .transition_execution("execution-1", ExecutionStatus::Running)
+            .unwrap();
+        let context = reviewed
+            .state
+            .recovery_context("execution-1")
+            .unwrap()
+            .unwrap();
+        reviewed
+            .state
+            .reconcile_terminal(
+                &context,
+                "completed",
+                Some("candidate-sha"),
+                b"reviewed-provider-history",
+            )
+            .unwrap();
+        assert_eq!(
+            reviewed.state.execution_status("execution-1").unwrap(),
+            Some(ExecutionStatus::AgentSucceeded)
+        );
+        assert_eq!(reviewed.state.reconciliation_event_count().unwrap(), 1);
     }
 
     #[test]

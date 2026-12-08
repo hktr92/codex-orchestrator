@@ -76,6 +76,15 @@ pub(crate) async fn run_command(
     cwd: &Path,
     command_timeout: Duration,
 ) -> PreflightCommandResult {
+    run_command_env(argv, cwd, command_timeout, &[]).await
+}
+
+pub(crate) async fn run_command_env(
+    argv: &[String],
+    cwd: &Path,
+    command_timeout: Duration,
+    env: &[(&str, &str)],
+) -> PreflightCommandResult {
     let started = Instant::now();
     if argv.is_empty() {
         return PreflightCommandResult {
@@ -91,6 +100,7 @@ pub(crate) async fn run_command(
     command
         .args(&argv[1..])
         .current_dir(cwd)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

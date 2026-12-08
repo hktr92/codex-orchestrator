@@ -62,3 +62,33 @@ fn default_probe_stays_non_model_and_completed_turn_is_the_only_success() {
     assert_eq!(non_tty_input.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&non_tty_input.stderr).contains("a terminal is unavailable"));
 }
+
+#[test]
+fn report_command_without_state_is_empty_and_read_only() {
+    let root = workspace();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "--initial-branch=main"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir(root.join("tasks")).unwrap();
+    std::fs::write(root.join("orchestrator.toml"),"schema_version=1\ntasks_dir=\"tasks\"\nbase_branch=\"main\"\nremote=\"origin\"\n[workspace]\nstrategy=\"existing-checkout\"\n[defaults]\nmodel=\"fixture-model\"\neffort=\"medium\"\n[policy]\nnetwork=false\napproval_mode=\"never\"\n[commands]\npreflight=[]\nvalidation=[[\"/bin/true\"]]\n[runtime]\nstartup_timeout_seconds=5\nrequest_timeout_seconds=5\nshutdown_timeout_seconds=2\n").unwrap();
+    std::fs::write(root.join("tasks/B1-0001.md"),"---\n{\"id\":\"B1-0001\",\"codex\":{},\"depends_on\":[],\"preflight\":[],\"validation\":[[\"/bin/true\"]]}\n---\nFixture.\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_codex-orchestrator"))
+        .args(["report", "--root"])
+        .arg(&root)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "[]");
+    assert!(!root.join(".git/orchestrator-task-state").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

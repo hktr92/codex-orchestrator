@@ -272,6 +272,7 @@ impl Project {
             }
         }
         tasks.sort_by(|a, b| a.metadata.id.cmp(&b.metadata.id));
+        crate::scheduler::TaskGraph::from_tasks(&tasks)?;
         Ok(Self {
             root,
             config,

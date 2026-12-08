@@ -75,9 +75,12 @@ fn request_from_locked_state(
         .validation_context(execution_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("execution {execution_id} was not found"))?;
-    if context.status != "agent_succeeded" {
+    if !matches!(
+        context.status.as_str(),
+        "agent_succeeded" | "validation_failed"
+    ) {
         return Err(format!(
-            "execution outcome is {}; only agent_succeeded can be validated",
+            "execution outcome is {}; only agent_succeeded or validation_failed can be validated",
             context.status
         ));
     }
@@ -435,6 +438,23 @@ async fn run_commands(
     results
 }
 
+fn log_command_phase(
+    state: &mut RepositoryState,
+    execution_id: &str,
+    phase: &str,
+    commands: &[CommandEvidence],
+) {
+    for command in commands {
+        let detail=serde_json::json!({"argv":command.argv,"exit_code":command.exit_code,"duration_ms":command.duration_ms,"stdout":command.stdout,"stderr":command.stderr,"error":command.error,"capture":"bounded; truncation status unavailable"}).to_string();
+        let outcome = if command.exit_code == Some(0) && command.error.is_none() {
+            "passed"
+        } else {
+            "failed"
+        };
+        let _ = state.record_event(execution_id, phase, outcome, Some(&detail));
+    }
+}
+
 fn ensure_passed(results: &[CommandEvidence], phase: &str) -> Result<(), String> {
     if results.is_empty() || results.iter().any(|result| result.error.is_some()) {
         Err(format!("{phase} validation failed"))
@@ -520,6 +540,12 @@ pub async fn admit_validate_commit(
     let result = async {
         candidate_results =
             run_commands(&report.validation_commands, &repository.root, deadline).await;
+        log_command_phase(
+            &mut state,
+            &report.execution_id,
+            "candidate_validation",
+            &candidate_results,
+        );
         ensure_passed(&candidate_results, "candidate")?;
         check_snapshot(&repository.root, report)?;
         verify_spec_and_policy(&project_root, report)?;
@@ -564,6 +590,9 @@ pub async fn admit_validate_commit(
             check_snapshot(&repository.root, report)?;
             verify_spec_and_policy(&project_root, report)?;
             let tree = git_text(&repository.root, &["write-tree"])?;
+            let attempt_id=state.recovery_context(&report.execution_id).map_err(|e|e.to_string())?.ok_or("missing execution attempt")?.attempt_id;
+            let intent=serde_json::json!({"attempt_id":attempt_id,"candidate_sha256":report.candidate_sha256,"reviewed_paths":reviewed,"candidate_commands":candidate_results,"spec_sha256":report.spec_sha256,"validation_policy_sha256":report.validation_policy_sha256}).to_string();
+            state.connection().execute("INSERT INTO commit_intents(execution_id,parent,tree,evidence) VALUES (?1,?2,?3,?4) ON CONFLICT(execution_id) DO UPDATE SET parent=excluded.parent,tree=excluded.tree,evidence=excluded.evidence",rusqlite::params![report.execution_id,candidate,tree,intent]).map_err(|e|e.to_string())?;
             let committed = git(
                 &repository.root,
                 &[
@@ -600,6 +629,12 @@ pub async fn admit_validate_commit(
         phase = "post-commit";
         committed_results =
             run_commands(&report.validation_commands, &repository.root, deadline).await;
+        log_command_phase(
+            &mut state,
+            &report.execution_id,
+            "committed_validation",
+            &committed_results,
+        );
         ensure_passed(&committed_results, "post-commit")?;
         if !changed_paths(&repository.root)?.is_empty() {
             return Err("post-commit validation changed workspace state".into());
@@ -690,4 +725,122 @@ fn safe_path(value: &str) -> bool {
         && path
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// Read the Git-visible candidate without modifying state or workspace.
+pub fn inspect_candidate(root: &Path, execution_id: &str) -> Result<serde_json::Value, String> {
+    let project = Project::load(root)?;
+    let state = RepositoryState::open_read_only(&project.root)
+        .map_err(|e| e.to_string())?
+        .ok_or("no state")?;
+    let context = state
+        .validation_context(execution_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown execution")?;
+    if Path::new(&context.project_root) != project.root {
+        return Err("project ownership mismatch".into());
+    }
+    let repo = GitRepository::discover(&context.workspace_path)?;
+    if repo.common_dir != state.paths().common_dir
+        || repo.root != Path::new(&context.workspace_path)
+    {
+        return Err("workspace ownership mismatch".into());
+    }
+    if git_text(&repo.root, &["branch", "--show-current"])? != context.branch {
+        return Err("workspace branch changed".into());
+    }
+    require_unstaged(&repo.root)?;
+    let policy: serde_json::Value =
+        serde_json::from_str(&context.policy_snapshot).map_err(|e| e.to_string())?;
+    Ok(
+        serde_json::json!({"execution_id":execution_id,"workspace_path":repo.root,"head":git_text(&repo.root,&["rev-parse","HEAD"])?,"status":context.status,"candidate_sha256":candidate_digest(&repo.root)?,"bound_candidate_sha256":policy["candidate_sha256"],"changed_paths":changed_paths(&repo.root)?}),
+    )
+}
+
+/// Recover only a clean exact host commit proven by a pre-commit durable intent.
+pub async fn retry_committed(
+    root: &Path,
+    execution_id: &str,
+    expected_head: &str,
+) -> Result<ValidationOutcome, String> {
+    let project = Project::load(root)?;
+    let _lock = RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?;
+    let mut state = RepositoryState::open(&project.root).map_err(|e| e.to_string())?;
+    let report = request_from_locked_state(&project.root, execution_id, &state)?;
+    let repo = GitRepository::discover(&report.workspace_path)?;
+    if repo.root != report.workspace_path || repo.common_dir != state.paths().common_dir {
+        return Err("workspace ownership mismatch".into());
+    }
+    let (parent, tree, raw): (String, String, Option<String>) = state
+        .connection()
+        .query_row(
+            "SELECT parent,tree,evidence FROM commit_intents WHERE execution_id=?1",
+            [execution_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| format!("no durable host commit intent: {e}"))?;
+    let intent: serde_json::Value =
+        serde_json::from_str(&raw.ok_or("missing reviewed commit intent")?)
+            .map_err(|e| e.to_string())?;
+    let attempt = state
+        .recovery_context(execution_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("missing execution attempt")?
+        .attempt_id;
+    if intent["attempt_id"] != attempt
+        || parent != report.initial_head
+        || intent["candidate_sha256"] != report.candidate_sha256
+        || intent["validation_policy_sha256"] != report.validation_policy_sha256
+        || intent["spec_sha256"] != report.spec_sha256
+    {
+        return Err("commit intent differs from admitted execution".into());
+    }
+    verify_candidate_identity(&repo.root, &report.branch, expected_head)?;
+    if git_text(&repo.root, &["rev-list", "--parents", "-n", "1", "HEAD"])?
+        != format!("{expected_head} {parent}")
+        || git_text(&repo.root, &["rev-parse", "HEAD^{tree}"])? != tree
+        || !changed_paths(&repo.root)?.is_empty()
+    {
+        return Err("commit is not the exact clean host-produced tree".into());
+    }
+    verify_spec_and_policy(&project.root, &report)?;
+    let results = run_commands(
+        &report.validation_commands,
+        &repo.root,
+        Duration::from_secs(report.validation_timeout_seconds),
+    )
+    .await;
+    let checked = (|| {
+        ensure_passed(&results, "post-commit retry")?;
+        verify_candidate_identity(&repo.root, &report.branch, expected_head)?;
+        if !changed_paths(&repo.root)?.is_empty() {
+            return Err("retry mutated workspace".into());
+        }
+        verify_spec_and_policy(&project.root, &report)
+    })();
+    if let Err(error) = checked {
+        let failure=serde_json::json!({"phase":"post-commit-retry","error":error,"observed_head":expected_head,"commands":results}).to_string();
+        state
+            .record_validation_failure(execution_id, failure.as_bytes())
+            .map_err(|e| e.to_string())?;
+        return Err(error);
+    }
+    let evidence=serde_json::json!({"schema_version":2,"task_id":report.task_id,"workspace_id":report.workspace_id,"task_revision_id":report.task_revision_id,"spec_sha256":report.spec_sha256,"validation_policy_sha256":report.validation_policy_sha256,"candidate_sha256":report.candidate_sha256,"candidate_head":parent,"commit_head":expected_head,"commit_tree":tree,"reviewed_paths":intent["reviewed_paths"],"candidate_commands":intent["candidate_commands"],"committed_commands":results,"human_acceptance":null,"provenance":"explicit-committed-retry"}).to_string();
+    let evidence_id = format!("validation-{execution_id}");
+    state
+        .record_validation(ValidationRecord {
+            id: &evidence_id,
+            execution_id,
+            task_revision_id: &report.task_revision_id,
+            policy_revision: &report.validation_policy_sha256,
+            code_head: expected_head,
+            command: "host-committed-retry",
+            exit_code: Some(0),
+            evidence: evidence.as_bytes(),
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(ValidationOutcome::Validated {
+        evidence_id,
+        commit_head: expected_head.to_owned(),
+    })
 }
