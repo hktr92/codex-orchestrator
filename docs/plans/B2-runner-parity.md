@@ -1,6 +1,6 @@
 # B2 — EPS runner parity and self-hosting
 
-Status: implementation and review follow-up published in PR #5; local compile/Clippy/test validation and owner cutover remain pending. B1 merged at 59df8fc. Python remains operational for all B2 tasks and review fixes. No new batch or task numbering for review follow-up. B3 is not queued until cutover approval.
+Status: PR #5 merged at 7f6a1ac80a211a5c23ee955c6a903f84328a20ee. Owner-reported cumulative validation, installation, legacy import, 14 historical revalidations and all-done readiness passed. See ../research/B2-owner-cutover-evidence.md. Owner selected the Rust host for B3; the first real native task and GitHub publication are the remaining live confirmation. Python is retained as a fallback only; no further Python runs against this imported history.
 
 Authorities: AGENTS.md; ../decisions/README.md (D1–D12); ../decisions/B0-owner-review.md (R1–R7); ../product/roadmap.md; ../architecture/baseline.md; ../research/bootstrap-runner.md; B1-single-task-execution.md; actual task.py and Rust code. Use actual legacy schema, not assumptions.
 

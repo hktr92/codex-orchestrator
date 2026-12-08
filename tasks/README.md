@@ -1,9 +1,9 @@
 # Task specifications
 
-Current queue: B0 (see ../docs/plans/B0-agent-runtime.md). Future batches are not queued.
+Current queue: B3 (see ../docs/plans/B3-autonomous-execution.md). B0–B2 remain canonical historical task specifications. B4 is not queued.
 
-The bootstrap runner scans top-level *.md except README.md. Each filename starts with its uppercase task ID. IDs match an uppercase alphanumeric prefix and four-digit sequence. Frontmatter must be JSON enclosed in --- delimiters; JSON is a YAML subset. See ../examples/task-template.md for a non-queued example.
+The installed Rust runner reads the configured tasks directory, scanning top-level Markdown task files except README.md. Each filename begins with its uppercase task ID (uppercase alphanumeric prefix and four-digit sequence). Frontmatter is JSON enclosed in --- delimiters. See ../examples/task-template.md for an example.
 
-Required metadata: id, codex.model, codex.effort, nonempty validation (argv arrays). Optional depends_on and preflight (argv arrays). Bootstrap runner has no status filter; keep drafts outside tasks/. The owner may override model/effort to match installed CLI. Each prefix selects a shared batch branch/worktree. Cross-batch dependencies require integration preserving validated ancestry.
+Metadata: id, codex (optional model and effort overrides within the object), depends_on, preflight and validation argv arrays. Supply all array fields; the effective validation list must be nonempty. Use the actual installed parser as authority. Keep drafts outside tasks/. Each prefix selects a shared batch branch/worktree. Cross-batch dependencies require integrated ancestry and current successful evidence. Model/effort can be explicitly overridden within advertised runtime capabilities.
 
-Canonical task body: context, objective, scope, out-of-scope, constraints, implementation stages, acceptance criteria, validation, Definition of Done and execution report. Report actual results; local automated validation is not human acceptance. Never modify active task specs or verification records to force success.
+Canonical task body: context, objective, scope, constraints, implementation stages, acceptance criteria, validation, Definition of Done and execution report. Report actual results; local automated validation is not human acceptance. Never modify active task specs or verification records to force success. The installed B2 runner requires explicit candidate admission; planned B3 features are not yet available in that binary.

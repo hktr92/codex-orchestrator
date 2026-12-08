@@ -1,6 +1,6 @@
 # Feature registry
 
-IDs are stable feature references, not executable task IDs. All implementation is pending unless independently evidenced. B0 and B1 are implemented and merged; B2 is currently queued. See the owner smoke evidence for the scope of live verification.
+IDs are stable feature references, not executable task IDs. All implementation is pending unless independently evidenced. B0–B2 are implemented and merged. The B2 owner migration and scheduler gate passed; B3 is queued. Live Rust task/publication evidence is still pending. See the owner smoke evidence for the scope of live verification.
 
 | Feature | Description | Target |
 | --- | --- | --- |

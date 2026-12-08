@@ -1,6 +1,6 @@
 # v0.1 implementation roadmap
 
-Approved direction; detailed specifications are authored one batch at a time. The 21 tasks below are planning slots, not proof of implementation. B0 and B1 are implemented and merged; B2 is queued. B3–B4 remain planning slots. B0–B2 use task.py, B3–B4 use Rust after the explicit cutover gate. Replan subsequent batches after reviewing evidence rather than freezing unverified contracts.
+Approved direction; detailed specifications are authored one batch at a time. The 21 tasks below are planning slots, not proof of implementation. B0–B2 are implemented and merged; owner-approved B2 historical migration and readiness gate passed on 7f6a1ac. B3 is queued for controlled first real Rust execution; B4 remains planning slots. B0–B2 used task.py; B3–B4 use the installed Rust host. Live native task execution/publication remains to be demonstrated. Replan subsequent batches after reviewing evidence rather than freezing unverified contracts.
 
 ## B0 — Agent runtime
 
