@@ -59,7 +59,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 "--review-candidate-sha256",
                 "--reason",
             ],
-            &[],
+            &["--quiet"],
         )?;
         let value = |name: &str| {
             args.iter()
@@ -74,7 +74,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         if (args[0] == "abandon") != reason.is_some() {
             return Err("--reason required only for abandon".into());
         }
-        let result = codex_orchestrator::execution::recover_attempt(
+        let result = codex_orchestrator::execution::recover_attempt_with_progress(
             &root,
             &value("--execution").ok_or("missing execution")?,
             value("--codex")
@@ -83,6 +83,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             &value("--review-candidate-sha256").ok_or("explicit reviewed fingerprint required")?,
             args[0] == "resume",
             reason.as_deref(),
+            !args.iter().any(|arg| arg == "--quiet"),
         )
         .await?;
         if let Some(report) = result {
@@ -209,7 +210,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .is_none_or(|arg| matches!(arg.as_str(), "help" | "--help"))
     {
         println!(
-            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] | tasks list|show|status|plan | sessions --task ID | reconcile --execution ID [--review-candidate-sha256 SHA256] | validate --execution ID --admit --scope PATH | candidate --execution ID | resume|continue|abandon --execution ID --review-candidate-sha256 SHA256 | validate-commit --execution ID --head SHA --admit | import-legacy --source PATH | revalidate-legacy --task ID --legacy-head SHA --owner NAME --admit | publish-only --task ID | report | logs | agent doctor|models|probe [options]",
+            "codex-orchestrator {}\nUsage: run --task ID [--root DIR] [--model MODEL] [--effort EFFORT] [--quiet] | next [--dry-run] [--root DIR] [--model MODEL] [--effort EFFORT] [--quiet] | tasks list|show|status|plan | sessions --task ID | reconcile --execution ID [--review-candidate-sha256 SHA256] | validate --execution ID --admit --scope PATH | candidate --execution ID | resume|continue|abandon --execution ID --review-candidate-sha256 SHA256 [--quiet] | validate-commit --execution ID --head SHA --admit | import-legacy --source PATH | revalidate-legacy --task ID --legacy-head SHA --owner NAME --admit | publish-only --task ID | report | logs | agent doctor|models|probe [options]",
             codex_orchestrator::VERSION
         );
         return Ok(());
@@ -501,7 +502,7 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     validate_flags(
         args,
         &["--root", "--task", "--codex", "--model", "--effort"],
-        &["--interactive"],
+        &["--interactive", "--quiet"],
     )?;
     let project_root = value("--root")
         .map(PathBuf::from)
@@ -510,14 +511,17 @@ async fn run_task(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let codex_executable = value("--codex")
         .map(PathBuf::from)
         .unwrap_or_else(|| "codex".into());
-    let report = codex_orchestrator::execution::run(codex_orchestrator::execution::RunOptions {
-        project_root,
-        task_id,
-        codex_executable,
-        interactive: args.iter().any(|arg| arg == "--interactive"),
-        model_override: value("--model"),
-        effort_override: value("--effort"),
-    })
+    let report = codex_orchestrator::execution::run_with_progress(
+        codex_orchestrator::execution::RunOptions {
+            project_root,
+            task_id,
+            codex_executable,
+            interactive: args.iter().any(|arg| arg == "--interactive"),
+            model_override: value("--model"),
+            effort_override: value("--effort"),
+        },
+        !args.iter().any(|arg| arg == "--quiet"),
+    )
     .await?;
     print_run_report(report)
 }
@@ -581,7 +585,7 @@ async fn run_next(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     validate_flags(
         args,
         &["--root", "--model", "--effort", "--codex"],
-        &["--dry-run", "--interactive"],
+        &["--dry-run", "--interactive", "--quiet"],
     )?;
     let value = |name: &str| {
         args.iter()
@@ -637,6 +641,11 @@ async fn run_next(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default(),
             if args.iter().any(|a| a == "--interactive") {
                 vec!["--interactive".into()]
+            } else {
+                Vec::new()
+            },
+            if args.iter().any(|a| a == "--quiet") {
+                vec!["--quiet".into()]
             } else {
                 Vec::new()
             },

@@ -306,6 +306,7 @@ async fn another_task_cannot_take_over_an_unresolved_workspace() {
 async fn explicit_resume_and_continuation_keep_execution_lineage() {
     for (mode, resume) in [
         ("cli-recovery-resume", true),
+        ("cli-recovery-unloaded", true),
         ("cli-recovery-continue", false),
     ] {
         let fixture = Fixture::new("");
@@ -387,4 +388,40 @@ async fn abandon_requires_confirmed_terminal_history_and_releases_candidate_rese
             .status,
         "abandoned"
     );
+}
+
+#[test]
+fn cli_live_progress_is_stderr_only_and_quiet_is_opt_in() {
+    for quiet in [false, true] {
+        let fixture = Fixture::new("");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codex-orchestrator"));
+        command
+            .args(["next", "--root"])
+            .arg(&fixture.root)
+            .arg("--codex")
+            .arg(env!("CARGO_BIN_EXE_fake_app_server"))
+            .env("FAKE_APP_SERVER_MODE", "cli-progress");
+        if quiet {
+            command.arg("--quiet");
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stdout.contains("outcome: agent-completed/unvalidated"));
+        assert!(!stdout.contains("fixture live message"));
+        for expected in [
+            "fixture live message",
+            "fixture summary",
+            "echo fixture",
+            "fixture command output",
+            "exit=0",
+            "src/fixture.rs",
+            "[usage]",
+            "[limits]",
+        ] {
+            assert_eq!(stderr.contains(expected), !quiet, "{stderr}");
+        }
+        assert!(!stderr.contains("hidden reasoning fixture"));
+    }
 }

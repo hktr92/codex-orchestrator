@@ -30,7 +30,7 @@ codex-orchestrator next --dry-run
 codex-orchestrator next
 ```
 
-`next` selects one eligible task in deterministic order. Alternatively, explicitly select a ready task:
+`next` selects one eligible task in deterministic order. Live host phases, provider messages, exposed summaries, command/file progress and observed usage are streamed to stderr; the final execution report stays on stdout. Pass `--quiet` to `next`, `run`, `resume` or `continue` to suppress progress. Live output may contain sensitive task or command text; it is not a persisted transcript or comprehensive secret filter. Alternatively, explicitly select a ready task:
 
 ```sh
 codex-orchestrator run --task B3-0001
@@ -74,7 +74,7 @@ codex-orchestrator continue --execution EXECUTION_ID --review-candidate-sha256 D
 codex-orchestrator abandon --execution EXECUTION_ID --review-candidate-sha256 DIGEST --reason "owner rejected candidate"
 ```
 
-Resume retains the owned provider thread; continuation creates a new session in the same execution lineage. Abandonment retains files and evidence. These require known terminal provider history and the applicable task, policy, workspace and candidate checks. Do not blindly retry an unknown provider outcome.
+Resume retains the owned provider thread; continuation creates a new session in the same execution lineage. Abandonment retains files and evidence. These require known terminal provider history and the applicable task, policy, workspace and candidate checks. A fresh App Server may read a persisted thread as notLoaded. Recovery may load it without starting a model turn, but still requires the exact recorded terminal history and confirmed idle state before proceeding. Do not blindly retry an unknown provider outcome.
 
 If validation failed after a host commit, exact committed recovery may be available:
 

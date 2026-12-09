@@ -8,6 +8,7 @@ use crate::{
     },
     controls,
     preflight::run_preflight,
+    progress::Progress,
     project::{EffectiveTask, Project, TaskSpec},
     state::{
         AttemptStatus, ExecutionRecord, ExecutionStatus, RepositoryState, RuntimeStatus,
@@ -187,6 +188,16 @@ fn policy_snapshot(
 /// Execute one selected task. The executable path is the narrow runtime injection point used by
 /// offline fake-process tests; no other runtime is started by this lifecycle.
 pub async fn run(options: RunOptions) -> Result<RunReport, String> {
+    run_with_progress(options, false).await
+}
+
+/// The CLI opts into live stderr progress; library callers retain silent execution.
+pub async fn run_with_progress(
+    options: RunOptions,
+    show_progress: bool,
+) -> Result<RunReport, String> {
+    let mut progress = Progress::new(show_progress);
+    progress.phase(format!("Preparing {}", options.task_id));
     let project = Project::load(&options.project_root)?;
     crate::scheduler::TaskGraph::from_tasks(&project.tasks)?;
     let task = project
@@ -206,7 +217,9 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     let evidence = crate::scheduler::EvidenceStore::open(&project.root)?;
     crate::scheduler::require_ready(&project, &task.metadata.id, &project.root, None, &evidence)?;
     let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
+    progress.phase("Resolving workspace");
     let workspace = repository.resolve_workspace(&project, task)?;
+    progress.phase(format!("Workspace ready: {}", workspace.path.display()));
     let target_branch = if workspace.branch.is_empty() {
         None
     } else {
@@ -232,6 +245,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         );
     }
     workspace.verify_task_spec(&project, task)?;
+    progress.phase("Running preflight");
     let preflight = run_preflight(
         &workspace,
         &project.root,
@@ -248,6 +262,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
         ));
     }
 
+    progress.phase("Preflight passed; checking runtime compatibility");
     let command_timeout = project.config.runtime.command_timeout_seconds;
     let validation_policy =
         crate::validation::policy_digest(&project.root, &effective.validation, command_timeout)?;
@@ -293,7 +308,12 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
     {
         return Err("validation policy changed before runtime start".into());
     }
+    progress.phase(format!(
+        "Runtime compatible: {} / {}",
+        effective.model, effective.effort
+    ));
     if project.config.workspace.strategy == "batch-worktree" {
+        progress.phase("Checking initial branch publication");
         crate::publication::publish_locked(
             &project,
             &lock_state,
@@ -302,6 +322,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             &workspace.head,
         )
         .await?;
+        progress.phase("Branch publication confirmed");
     }
     let instructions = read_workspace_instructions(&workspace.path)?;
     let prompt = make_prompt(task, &instructions)?;
@@ -418,6 +439,7 @@ pub async fn run(options: RunOptions) -> Result<RunReport, String> {
             interactive,
             resume: None,
         },
+        &mut progress,
     )
     .await
 }
@@ -429,7 +451,7 @@ struct AttemptPlan {
     turn_record_id: String,
     prompt: String,
     interactive: bool,
-    resume: Option<String>,
+    resume: Option<(String, String, String)>,
 }
 
 async fn execute_attempt(
@@ -438,6 +460,7 @@ async fn execute_attempt(
     state: &mut RepositoryState,
     report_context: ReportContext<'_>,
     plan: AttemptPlan,
+    progress: &mut Progress,
 ) -> Result<RunReport, String> {
     let AttemptPlan {
         execution_id,
@@ -467,6 +490,7 @@ async fn execute_attempt(
         Duration::from_secs(project.config.runtime.request_timeout_seconds);
     runtime_config.shutdown_timeout =
         Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
+    progress.phase(format!("Execution {execution_id}: connecting to App Server"));
     let mut adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
         Ok(adapter) => adapter,
         Err(error) => {
@@ -491,13 +515,28 @@ async fn execute_attempt(
         }
     };
 
-    let started = if let Some(id) = resume {
+    let started = if let Some((id, previous_turn, previous_status)) = resume {
+        progress.phase("Resuming recorded provider session");
         state
             .set_runtime_session_id(&session_id, &id)
             .map_err(|e| e.to_string())?;
         let thread = ThreadId(id);
-        adapter.resume_thread(thread.clone()).await.map(|_| thread)
+        async {
+            adapter.resume_thread(thread.clone()).await?;
+            let history = adapter.read_thread(&thread).await?;
+            check_terminal_history(
+                &history,
+                &workspace.path,
+                &previous_turn,
+                Some(&previous_status),
+                false,
+            )
+            .map_err(crate::codex::AdapterError::UnknownOutcome)?;
+            Ok(thread)
+        }
+        .await
     } else {
+        progress.phase("Starting provider session");
         adapter.start_thread().await
     };
     let provider_session_id = match started {
@@ -554,6 +593,10 @@ async fn execute_attempt(
             ));
         }
     };
+    progress.phase(format!(
+        "Session {}: starting turn",
+        provider_session_id.as_deref().unwrap_or("unknown")
+    ));
     let turn_id = match adapter
         .start_turn(&prompt, Some(&effective.effort), None)
         .await
@@ -612,6 +655,7 @@ async fn execute_attempt(
         }
     };
 
+    progress.phase(format!("Turn {} running", turn_id.0));
     let mut last_usage = UsageSnapshot::default();
     let mut cumulative_usage = UsageSnapshot::default();
     let mut unresolved_critical = false;
@@ -653,6 +697,9 @@ async fn execute_attempt(
                 adapter.next_event(),
             ) => event
         };
+        if let Ok(Ok(Some(event))) = &next {
+            progress.event(event, provider_session_id.as_deref(), &turn_id);
+        }
         match next {
             Err(_) => {
                 break AgentOutcome::Unknown(
@@ -743,6 +790,7 @@ async fn execute_attempt(
             Ok(Ok(Some(_))) => {}
         }
     };
+    progress.phase("Closing provider connection and binding candidate");
     let shutdown = adapter.shutdown().await;
     if provider_terminal.is_none() {
         provider_terminal = shutdown.terminal_status.clone();
@@ -844,6 +892,7 @@ async fn execute_attempt(
         _ => None,
     };
     let _ = state.record_event(&execution_id, "runtime", outcome_name, outcome_detail);
+    progress.phase(format!("Execution outcome: {outcome_name}"));
     Ok(report(
         (execution_id, attempt_id, session_id),
         (provider_session_id, Some(turn_id.0)),
@@ -1028,7 +1077,7 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
         Duration::from_secs(project.config.runtime.request_timeout_seconds);
     runtime_config.shutdown_timeout =
         Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
-    let adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
+    let mut adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
         Ok(adapter) => adapter,
         Err(error) => {
             return reject(
@@ -1037,14 +1086,19 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
             );
         }
     };
-    let history = match adapter
-        .read_thread(&ThreadId(provider_session_id.to_owned()))
-        .await
+    let history = match confirm_idle_history(
+        &mut adapter,
+        &ThreadId(provider_session_id.to_owned()),
+        &workspace_path,
+        provider_turn_id,
+        None,
+    )
+    .await
     {
         Ok(history) => history,
         Err(error) => {
             let _ = adapter.shutdown().await;
-            return reject(&mut state, format!("thread/read failed: {error}"));
+            return reject(&mut state, format!("provider history check failed: {error}"));
         }
     };
     let _ = adapter.shutdown().await;
@@ -1158,6 +1212,77 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
     })
 }
 
+/// A fresh App Server may report a persisted thread as notLoaded. That is not
+/// idle evidence. Verify identity, cwd and terminal history before loading it,
+/// then require an actual idle read of that same thread and latest turn.
+fn check_terminal_history(
+    history: &Value,
+    path: &Path,
+    expected_turn: &str,
+    expected_status: Option<&str>,
+    allow_unloaded: bool,
+) -> Result<(), String> {
+    if history
+        .pointer("/thread/cwd")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .and_then(|path| path.canonicalize().ok())
+        .as_deref()
+        != Some(path)
+    {
+        return Err("provider thread cwd differs from recorded workspace".into());
+    }
+    let thread_status = history
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str);
+    let turns = history
+        .pointer("/thread/turns")
+        .and_then(Value::as_array)
+        .ok_or("missing provider turn history")?;
+    let latest = turns.last().ok_or("missing provider turn history")?;
+    let latest_id = latest["id"].as_str();
+    let latest_status = latest["status"].as_str();
+    let terminal = |status| matches!(status, Some("completed" | "failed" | "interrupted"));
+    if !(thread_status == Some("idle")
+        || allow_unloaded && thread_status == Some("notLoaded"))
+        || latest_id != Some(expected_turn)
+        || expected_status.is_some_and(|status| latest_status != Some(status))
+        || turns
+            .iter()
+            .any(|turn| !terminal(turn["status"].as_str()))
+    {
+        return Err(format!(
+            "provider history not confirmed: thread_status={thread_status:?}, latest_turn={latest_id:?}, latest_status={latest_status:?}; expected idle, turn={expected_turn:?}, terminal_status={expected_status:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn confirm_idle_history(
+    adapter: &mut CodexAdapter,
+    thread: &ThreadId,
+    path: &Path,
+    expected_turn: &str,
+    expected_status: Option<&str>,
+) -> Result<Value, String> {
+    let mut history = adapter.read_thread(thread).await.map_err(|e| e.to_string())?;
+    check_terminal_history(&history, path, expected_turn, expected_status, true)?;
+    if history
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str)
+        == Some("notLoaded")
+    {
+        // This is a non-model thread/resume. Do not start a turn here.
+        adapter
+            .resume_thread(thread.clone())
+            .await
+            .map_err(|e| format!("cannot confirm unloaded provider thread: {e}"))?;
+        history = adapter.read_thread(thread).await.map_err(|e| e.to_string())?;
+    }
+    check_terminal_history(&history, path, expected_turn, expected_status, false)?;
+    Ok(history)
+}
+
 /// Explicit, task-owned follow-up. No automatic replay after ambiguous remote outcome.
 pub async fn recover_attempt(
     root: &Path,
@@ -1167,6 +1292,29 @@ pub async fn recover_attempt(
     resume: bool,
     abandon_reason: Option<&str>,
 ) -> Result<Option<RunReport>, String> {
+    recover_attempt_with_progress(
+        root,
+        execution_id,
+        codex_executable,
+        digest,
+        resume,
+        abandon_reason,
+        false,
+    )
+    .await
+}
+
+pub async fn recover_attempt_with_progress(
+    root: &Path,
+    execution_id: &str,
+    codex_executable: PathBuf,
+    digest: &str,
+    resume: bool,
+    abandon_reason: Option<&str>,
+    show_progress: bool,
+) -> Result<Option<RunReport>, String> {
+    let mut progress = Progress::new(show_progress);
+    progress.phase(format!("Checking recovery for {execution_id}"));
     let project = Project::load(root)?;
     let _lock = RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?;
     let mut state = RepositoryState::open(&project.root).map_err(|e| e.to_string())?;
@@ -1259,7 +1407,8 @@ pub async fn recover_attempt(
     config.startup_timeout = Duration::from_secs(project.config.runtime.startup_timeout_seconds);
     config.request_timeout = Duration::from_secs(project.config.runtime.request_timeout_seconds);
     config.shutdown_timeout = Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
-    let adapter = CodexAdapter::connect(
+    progress.phase("Checking recorded provider history");
+    let mut adapter = CodexAdapter::connect(
         config,
         RuntimePolicy {
             mode: ApprovalMode::Unattended,
@@ -1270,33 +1419,17 @@ pub async fn recover_attempt(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let history = adapter.read_thread(&ThreadId(old_thread.clone())).await;
+    let history = confirm_idle_history(
+        &mut adapter,
+        &ThreadId(old_thread.clone()),
+        &path,
+        old_turn,
+        Some(&context.turn_status),
+    )
+    .await;
     adapter.shutdown().await;
-    let history = history.map_err(|e| e.to_string())?;
-    if history
-        .pointer("/thread/cwd")
-        .and_then(Value::as_str)
-        .map(Path::new)
-        .and_then(|path| path.canonicalize().ok())
-        .as_ref()
-        != Some(&path)
-    {
-        return Err("provider thread cwd differs from recorded workspace".into());
-    }
-    let latest = history
-        .pointer("/thread/turns")
-        .and_then(Value::as_array)
-        .and_then(|turns| turns.last())
-        .ok_or("missing provider turn history")?;
-    if history
-        .pointer("/thread/status/type")
-        .and_then(Value::as_str)
-        != Some("idle")
-        || latest["id"].as_str() != Some(old_turn.as_str())
-        || latest["status"].as_str() != Some(context.turn_status.as_str())
-    {
-        return Err("provider thread is not confirmed idle at the recorded terminal turn".into());
-    }
+    history?;
+    progress.phase("Recorded terminal turn and idle thread confirmed");
     if let Some(reason) = abandon_reason {
         state.abandon(&context, reason).map_err(|e| e.to_string())?;
         return Ok(None);
@@ -1394,8 +1527,15 @@ pub async fn recover_attempt(
             turn_record_id,
             prompt,
             interactive: false,
-            resume: resume.then(|| old_thread.clone()),
+            resume: resume.then(|| {
+                (
+                    old_thread.clone(),
+                    old_turn.clone(),
+                    context.turn_status.clone(),
+                )
+            }),
         },
+        &mut progress,
     )
     .await
     .map(Some)
