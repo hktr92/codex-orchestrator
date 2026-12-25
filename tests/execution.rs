@@ -425,3 +425,44 @@ fn cli_live_progress_is_stderr_only_and_quiet_is_opt_in() {
         assert!(!stderr.contains("hidden reasoning fixture"));
     }
 }
+
+#[tokio::test]
+async fn external_release_pin_blocks_wrong_artifact_before_model_start() {
+    // The producer and consumer have independent Git roots and state stores.
+    let producer = Fixture::new("");
+    let consumer = Fixture::new("");
+    let artifact = producer.root.join("release.txt");
+    std::fs::write(&artifact, "v1").unwrap();
+    let pin = Command::new("sha256sum").arg(&artifact).output().unwrap();
+    assert!(pin.status.success());
+    std::fs::write(consumer.root.join("release.sha256"), pin.stdout).unwrap();
+    let task = consumer.root.join("tasks/B1-0001.md");
+    let bytes = std::fs::read_to_string(&task).unwrap().replace(
+        r#""preflight":[]"#,
+        r#""preflight":[["sha256sum","--check","release.sha256"]]"#,
+    );
+    std::fs::write(task, bytes).unwrap();
+    for args in [
+        &["add", "release.sha256"][..],
+        &["commit", "-am", "pin external release"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&consumer.root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    std::fs::write(&artifact, "v2").unwrap();
+    let err = consumer.run("cli-completed").await.unwrap_err();
+    assert!(err.contains("preflight failed"), "{err}");
+    assert_eq!(consumer.state().count("executions").unwrap(), 0);
+    std::fs::write(&artifact, "v1").unwrap();
+    assert_eq!(
+        consumer.run("cli-completed").await.unwrap().outcome,
+        AgentOutcome::CompletedUnvalidated
+    );
+}

@@ -124,7 +124,10 @@ fn main() {
                     json!({"id":id,"result":{"thread":{"id":if mode=="cli-recovery-continue"{"thr_continued"}else{"thr_cli"}},"cwd":message["params"]["cwd"],"approvalPolicy":message["params"]["approvalPolicy"],"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[message["params"]["cwd"]]}}}),
                 ),
                 "thread/resume"
-                    if matches!(mode.as_str(), "cli-recovery-resume" | "cli-recovery-unloaded") =>
+                    if matches!(
+                        mode.as_str(),
+                        "cli-recovery-resume" | "cli-recovery-unloaded"
+                    ) =>
                 {
                     cli_thread_loaded = true;
                     emit(
@@ -163,15 +166,33 @@ fn main() {
                     }
                     if mode == "cli-progress" {
                         let thread_id = &message["params"]["threadId"];
-                        emit(json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"fixture live message"}}));
-                        emit(json!({"method":"item/reasoning/summaryTextDelta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"fixture summary"}}));
-                        emit(json!({"method":"item/reasoning/textDelta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"hidden reasoning fixture"}}));
-                        emit(json!({"method":"item/started","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"commandExecution","command":"echo fixture","status":"inProgress"}}}));
-                        emit(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"fixture command output"}}));
-                        emit(json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"commandExecution","status":"completed","exitCode":0,"durationMs":1}}}));
-                        emit(json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"fileChange","status":"completed","changes":[{"path":"src/fixture.rs"}]}}}));
-                        emit(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":turn_id,"tokenUsage":{"total":{"inputTokens":10,"outputTokens":3,"totalTokens":13}}}}));
-                        emit(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":1},"secondary":{"usedPercent":7}}}}));
+                        emit(
+                            json!({"method":"item/agentMessage/delta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"fixture live message"}}),
+                        );
+                        emit(
+                            json!({"method":"item/reasoning/summaryTextDelta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"fixture summary"}}),
+                        );
+                        emit(
+                            json!({"method":"item/reasoning/textDelta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"hidden reasoning fixture"}}),
+                        );
+                        emit(
+                            json!({"method":"item/started","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"commandExecution","command":"echo fixture","status":"inProgress"}}}),
+                        );
+                        emit(
+                            json!({"method":"item/commandExecution/outputDelta","params":{"threadId":thread_id,"turnId":turn_id,"delta":"fixture command output"}}),
+                        );
+                        emit(
+                            json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"commandExecution","status":"completed","exitCode":0,"durationMs":1}}}),
+                        );
+                        emit(
+                            json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,"item":{"type":"fileChange","status":"completed","changes":[{"path":"src/fixture.rs"}]}}}),
+                        );
+                        emit(
+                            json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":turn_id,"tokenUsage":{"total":{"inputTokens":10,"outputTokens":3,"totalTokens":13}}}}),
+                        );
+                        emit(
+                            json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":1},"secondary":{"usedPercent":7}}}}),
+                        );
                     }
                     let mut params = json!({"threadId":message["params"]["threadId"],"turn":{"id":turn_id,"status":"completed","items":[]}});
                     if mode == "cli-interrupted" {

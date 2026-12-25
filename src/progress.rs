@@ -139,9 +139,7 @@ impl Progress {
                 thread_id,
                 turn_id,
                 raw,
-            } if session == Some(thread_id.0.as_str())
-                && turn_id.as_ref() == Some(active_turn) =>
-            {
+            } if session == Some(thread_id.0.as_str()) && turn_id.as_ref() == Some(active_turn) => {
                 if let Some(delta) = raw["delta"].as_str() {
                     self.agent_delta_seen = true;
                     self.delta("agent", delta);
@@ -151,9 +149,7 @@ impl Progress {
                 thread_id,
                 turn_id,
                 raw,
-            } if session == Some(thread_id.0.as_str())
-                && turn_id.as_ref() == Some(active_turn) =>
-            {
+            } if session == Some(thread_id.0.as_str()) && turn_id.as_ref() == Some(active_turn) => {
                 if let Some(delta) = raw["delta"].as_str() {
                     self.delta("output", delta);
                 }
@@ -217,7 +213,9 @@ impl Progress {
                     );
                 }
             }
-            RuntimeEvent::ServerRequest(_) => self.line("host", "provider requested input/approval"),
+            RuntimeEvent::ServerRequest(_) => {
+                self.line("host", "provider requested input/approval")
+            }
             RuntimeEvent::Completed(result) if &result.id == active_turn => {
                 self.line("host", &format!("provider turn: {:?}", result.status));
             }
