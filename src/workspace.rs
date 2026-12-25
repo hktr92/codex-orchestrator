@@ -107,12 +107,7 @@ impl GitRepository {
     }
     fn prepare_batch(&self, project: &Project, task: &TaskSpec) -> Result<Workspace, String> {
         let (base_ref, base_head) = self.base_ref(&project.config.base_branch)?;
-        let prefix = task
-            .metadata
-            .id
-            .split('-')
-            .next()
-            .ok_or("invalid task id")?;
+        let prefix = task.metadata.batch_key();
         let branch = format!("batch/{}", prefix.to_ascii_lowercase());
         if !git(&self.root, &["check-ref-format", "--branch", &branch])?
             .status

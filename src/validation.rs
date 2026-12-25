@@ -292,7 +292,7 @@ pub(crate) fn require_unstaged(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Bind the command contract plus config and directly referenced repository-local files.
+/// Bind the command contract plus config, explicit inputs and directly referenced local files.
 /// This is not a hermetic dependency closure: shell expressions, PATH executables and
 /// transitive inputs are trusted project policy, not inferred dependencies.
 pub(crate) fn policy_digest(
@@ -312,6 +312,20 @@ pub(crate) fn policy_digest(
         "orchestrator.toml".to_owned(),
         fingerprint_path(root, "orchestrator.toml")?,
     );
+    // Include reviewed transitive inputs in the existing file map. An empty
+    // declaration preserves the digest of every pre-existing policy.
+    let config = crate::project::ProjectConfig::parse(
+        &fs::read_to_string(config).map_err(|e| e.to_string())?,
+    )?;
+    for relative in config.commands.validation_inputs {
+        let path = root.join(&relative);
+        if !path.is_file() || path.canonicalize().map_err(|e| e.to_string())? != path {
+            return Err(format!(
+                "validation input {relative:?} must be a regular file without symlinks"
+            ));
+        }
+        files.insert(relative.clone(), fingerprint_path(root, &relative)?);
+    }
     for argument in commands.iter().flatten() {
         let path = Path::new(argument);
         let path = if path.is_absolute() {
