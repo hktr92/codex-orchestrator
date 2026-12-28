@@ -904,6 +904,10 @@ fn csv_cell(value: &serde_json::Value) -> String {
 }
 
 fn run_logs(root: PathBuf, execution: Option<String>, task: Option<String>, limit: i64) -> Outcome {
+    // Keep logs readable when the task queue is malformed or absent.
+    if root.join("orchestrator.toml").try_exists()? {
+        codex_orchestrator::project::ProjectConfig::require_single_repository(&root)?;
+    }
     let Some(state) = codex_orchestrator::state::RepositoryState::open_read_only(root)? else {
         println!("no runner state database; no logs");
         return Ok(());
@@ -928,7 +932,26 @@ fn run_logs(root: PathBuf, execution: Option<String>, task: Option<String>, limi
 
 fn run_inspection(root: PathBuf, action: Option<TaskAction>) -> Outcome {
     use codex_orchestrator::project::Project;
-    let project = Project::load(root)?;
+    let project = match action {
+        Some(TaskAction::Status | TaskAction::Plan) => Project::load(root)?,
+        _ => Project::inspect(root)?,
+    };
+    if let Some(repos) = &project.inventory {
+        println!("mode=inspection-only");
+        if action.is_none() {
+            for (name, repo) in repos {
+                print!(
+                    "repository={name} path={} head={}",
+                    repo.path.display(),
+                    repo.head
+                );
+                if let Some(pin) = &repo.gitlink {
+                    print!(" gitlink={pin} drift={}", pin != &repo.head);
+                }
+                println!();
+            }
+        }
+    }
     match action {
         None => println!(
             "schema_version={} root={} tasks_dir={} base_branch={} remote={} workspace={} network={} approval_mode={} default_model={} default_effort={} tasks={}",
@@ -970,7 +993,13 @@ fn run_inspection(root: PathBuf, action: Option<TaskAction>) -> Outcome {
                 effective.network,
                 effective.approval_mode
             );
-            if project.config.workspace.strategy == "batch-worktree" {
+            let scope = codex_orchestrator::repositories::Scope::resolve(
+                &task.metadata,
+                project.inventory.as_ref(),
+            )?;
+            println!("targets={:?} context={:?}", scope.targets, scope.context);
+            if project.inventory.is_none() && project.config.workspace.strategy == "batch-worktree"
+            {
                 println!(
                     "branch=batch/{}",
                     task.metadata.batch_key().to_ascii_lowercase()

@@ -29,6 +29,7 @@ pub mod preflight;
 mod progress;
 pub mod project;
 pub mod publication;
+pub mod repositories;
 pub mod scheduler;
 pub mod state;
 pub mod validation;
