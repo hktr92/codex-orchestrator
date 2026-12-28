@@ -160,6 +160,17 @@ pub enum Command {
 #[derive(Subcommand)]
 pub enum ProjectAction {
     Show,
+    /// Prepare a detached multi-repository workspace without starting a model.
+    Prepare {
+        #[arg(long, value_parser = nonblank)]
+        task: String,
+        /// New directory outside the project and source checkouts.
+        #[arg(long)]
+        destination: std::path::PathBuf,
+        /// Use independent local clones instead of linked worktrees.
+        #[arg(long)]
+        independent_clones: bool,
+    },
 }
 
 #[derive(Subcommand)]

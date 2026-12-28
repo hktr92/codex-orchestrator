@@ -26,6 +26,7 @@ pub mod execution;
 pub mod historical;
 pub mod interaction;
 pub mod preflight;
+pub mod preparation;
 mod progress;
 pub mod project;
 pub mod publication;
