@@ -159,9 +159,34 @@ fn success(out: Output) -> String {
 #[test]
 fn batch_worktree_full_flow_retries_publication_without_agent_replay() {
     let f = Fixture::new();
+    check_publication_retry(&f, "B3-0001", "B3-0002", "b3");
+}
+
+#[test]
+fn different_domains_share_an_explicit_batch_and_resume_after_publication() {
+    let f = Fixture::new();
+    for (legacy, id) in [("B3-0001", "MONEY-0001"), ("B3-0002", "LEDGER-0001")] {
+        let old = f.root.join(format!("tasks/{legacy}.md"));
+        let bytes = fs::read_to_string(&old)
+            .unwrap()
+            .replace("B3-0001", "MONEY-0001")
+            .replace("B3-0002", "LEDGER-0001")
+            .replacen('{', r#"{"batch":"WAVE-12","#, 1);
+        fs::remove_file(old).unwrap();
+        fs::write(f.root.join(format!("tasks/{id}.md")), bytes).unwrap();
+    }
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    f.script("gh", &gh.replace("batch/b3", "batch/wave-12"));
+    f.git(&["add", "tasks"]);
+    f.git(&["commit", "-m", "explicit batch"]);
+    f.git(&["push", "origin", "main"]);
+    check_publication_retry(&f, "MONEY-0001", "LEDGER-0001", "wave-12");
+}
+fn check_publication_retry(f: &Fixture, first: &str, second: &str, batch: &str) {
+    let branch = format!("refs/heads/batch/{batch}");
     let base = f.git(&["rev-parse", "HEAD"]);
     let dry = success(f.cli(&["next", "--dry-run"]));
-    assert!(dry.contains("next: B3-0001"));
+    assert!(dry.contains(&format!("next: {first}")));
     assert!(!f.root.join(".git/orchestrator-task-state").exists());
     let run = success(f.cli(&["next", "--codex", env!("CARGO_BIN_EXE_fake_app_server")]));
     assert!(run.contains("agent-completed/unvalidated"));
@@ -169,8 +194,8 @@ fn batch_worktree_full_flow_retries_publication_without_agent_replay() {
         .lines()
         .find_map(|line| line.strip_prefix("execution_id: "))
         .unwrap();
-    assert_eq!(f.remote_head("refs/heads/batch/b3"), base);
-    let worktree = f.parent.join("repo-worktrees/b3");
+    assert_eq!(f.remote_head(&branch), base);
+    let worktree = f.parent.join(format!("repo-worktrees/{batch}"));
     assert!(worktree.join("src/generated.rs").is_file());
     let candidate = success(f.cli(&["candidate", "--execution", id]));
     assert!(candidate.contains("src/generated.rs"));
@@ -189,13 +214,13 @@ fn batch_worktree_full_flow_retries_publication_without_agent_replay() {
         String::from_utf8_lossy(&failed.stderr)
     );
     assert_eq!(f.state().count("validation_evidence").unwrap(), 1);
-    let head = f.git(&["rev-parse", "refs/heads/batch/b3"]);
-    assert_eq!(f.remote_head("refs/heads/batch/b3"), head);
+    let head = f.git(&["rev-parse", &branch]);
+    assert_eq!(f.remote_head(&branch), head);
     assert_eq!(f.remote_head("refs/heads/main"), base);
     let blocked = success(f.cli(&["next", "--dry-run"]));
     assert!(blocked.contains("publication pending"));
     assert!(blocked.contains("next: none"));
-    success(f.cli(&["publish-only", "--task", "B3-0001"]));
+    success(f.cli(&["publish-only", "--task", first]));
     assert_eq!(
         fs::read_to_string(f.parent.join("pr-state")).unwrap(),
         "create\n"
@@ -203,5 +228,5 @@ fn batch_worktree_full_flow_retries_publication_without_agent_replay() {
     assert_eq!(f.state().count("executions").unwrap(), 1);
     assert_eq!(f.state().count("provider_turns").unwrap(), 1);
     let dry = success(f.cli(&["next", "--dry-run"]));
-    assert!(dry.contains("next: B3-0002"), "{dry}");
+    assert!(dry.contains(&format!("next: {second}")), "{dry}");
 }

@@ -40,6 +40,8 @@ pub struct PolicyConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandsConfig {
+    #[serde(default)]
+    pub validation_inputs: Vec<String>,
     pub preflight: Vec<Vec<String>>,
     pub validation: Vec<Vec<String>>,
 }
@@ -71,10 +73,19 @@ fn default_turn_timeout() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct TaskMetadata {
     pub id: String,
+    pub batch: Option<String>,
+    #[serde(default)]
+    pub acceptance: Vec<AcceptanceCheck>,
     pub codex: TaskCodex,
     pub depends_on: Vec<String>,
     pub preflight: Vec<Vec<String>>,
     pub validation: Vec<Vec<String>>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceCheck {
+    pub criterion: String,
+    pub command: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,6 +174,15 @@ impl ProjectConfig {
         }
         if self.policy.approval_mode != "on-request" && self.policy.approval_mode != "never" {
             return Err(invalid("policy.approval_mode must be on-request or never"));
+        }
+        let mut inputs = BTreeSet::new();
+        for path in &self.commands.validation_inputs {
+            if !safe_relative_path(path)
+                || path.split('/').any(|p| p == ".git")
+                || !inputs.insert(path)
+            {
+                return Err(format!("invalid or duplicate validation input {path:?}"));
+            }
         }
         validate_commands(&self.commands.preflight, "commands.preflight")?;
         validate_commands(&self.commands.validation, "commands.validation")?;
@@ -315,6 +335,7 @@ impl Project {
                 .validation
                 .iter()
                 .chain(&task.metadata.validation)
+                .chain(task.metadata.acceptance.iter().map(|check| &check.command))
                 .cloned()
                 .collect(),
         })
@@ -340,6 +361,11 @@ pub fn parse_task(bytes: &[u8]) -> Result<TaskMetadata, String> {
     }
     let m: TaskMetadata = serde_json::from_str(&frontmatter)
         .map_err(|e| format!("malformed EPS JSON metadata: {e}"))?;
+    if let Some(batch) = &m.batch
+        && (!valid_slug(batch) || batch.len() > 64)
+    {
+        return Err(format!("invalid batch {batch:?}"));
+    }
     if !valid_task_id(&m.id) {
         return Err(format!("invalid task id {}", m.id));
     }
@@ -359,6 +385,14 @@ pub fn parse_task(bytes: &[u8]) -> Result<TaskMetadata, String> {
         return Err("validation must contain at least one command".into());
     }
     validate_commands(&m.validation, "validation")?;
+    let mut criteria = BTreeSet::new();
+    for check in &m.acceptance {
+        let name = check.criterion.trim();
+        if name.is_empty() || !criteria.insert(name) {
+            return Err(format!("empty or duplicate acceptance criterion {name:?}"));
+        }
+        validate_commands(std::slice::from_ref(&check.command), "acceptance")?;
+    }
     let mut deps = BTreeSet::new();
     for dep in &m.depends_on {
         if !valid_task_id(dep) {
@@ -370,13 +404,38 @@ pub fn parse_task(bytes: &[u8]) -> Result<TaskMetadata, String> {
     }
     Ok(m)
 }
+fn valid_slug(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_uppercase())
+        && s.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+}
+
 fn valid_task_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 7
-        && b[0] == b'B'
-        && b[1].is_ascii_digit()
-        && b[2] == b'-'
-        && b[3..].iter().all(u8::is_ascii_digit)
+    s.len() <= 64
+        && s.rsplit_once('-').is_some_and(|(key, n)| {
+            valid_slug(key) && n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+impl TaskMetadata {
+    /// Preserve numbered B batches. Other namespaces default to a fresh branch per task.
+    pub fn batch_key(&self) -> &str {
+        if let Some(key) = &self.batch {
+            return key;
+        }
+        if let Some((prefix, _)) = self.id.rsplit_once('-')
+            && prefix
+                .strip_prefix('B')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return prefix;
+        }
+        &self.id
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +511,41 @@ shutdown_timeout_seconds=3
         let bounded =
             config("tasks").replace("request_timeout_seconds=30", "request_timeout_seconds=3601");
         assert!(ProjectConfig::parse(&bounded).is_err());
+    }
+    #[test]
+    fn shipped_template_parses() {
+        let template = parse_task(include_bytes!("../examples/task-template.md")).unwrap();
+        assert_eq!(template.id, "ORCH-0001");
+    }
+    #[test]
+    fn task_identity_and_batch_are_independent() {
+        for (id, key) in [
+            ("B3-0001", "B3"),
+            ("B123-0001", "B123"),
+            ("LEDGER-0001", "LEDGER-0001"),
+            ("CORE-MONEY-0001", "CORE-MONEY-0001"),
+        ] {
+            let bytes = task(id, "[]");
+            let parsed = parse_task(bytes.as_bytes()).unwrap();
+            assert_eq!(parsed.batch_key(), key);
+            let grouped = bytes.replacen('{', r#"{"batch":"WAVE-12","#, 1);
+            assert_eq!(
+                parse_task(grouped.as_bytes()).unwrap().batch_key(),
+                "WAVE-12"
+            );
+            assert!(parse_task(grouped.replace("WAVE-12", "../main").as_bytes()).is_err());
+        }
+        for id in [
+            "A-1",
+            "A--0001",
+            "A-00000",
+            "X/../Y-0001",
+            "-0001",
+            "é-0001",
+            "a-0001",
+        ] {
+            assert!(parse_task(task(id, "[]").as_bytes()).is_err(), "{id}");
+        }
     }
     #[test]
     fn parses_exact_eps_bytes_and_stable_sha256() {

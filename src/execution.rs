@@ -490,7 +490,9 @@ async fn execute_attempt(
         Duration::from_secs(project.config.runtime.request_timeout_seconds);
     runtime_config.shutdown_timeout =
         Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
-    progress.phase(format!("Execution {execution_id}: connecting to App Server"));
+    progress.phase(format!(
+        "Execution {execution_id}: connecting to App Server"
+    ));
     let mut adapter = match CodexAdapter::connect(runtime_config, provider_policy).await {
         Ok(adapter) => adapter,
         Err(error) => {
@@ -1098,7 +1100,10 @@ pub async fn reconcile(options: ReconcileOptions) -> Result<String, String> {
         Ok(history) => history,
         Err(error) => {
             let _ = adapter.shutdown().await;
-            return reject(&mut state, format!("provider history check failed: {error}"));
+            return reject(
+                &mut state,
+                format!("provider history check failed: {error}"),
+            );
         }
     };
     let _ = adapter.shutdown().await;
@@ -1243,13 +1248,10 @@ fn check_terminal_history(
     let latest_id = latest["id"].as_str();
     let latest_status = latest["status"].as_str();
     let terminal = |status| matches!(status, Some("completed" | "failed" | "interrupted"));
-    if !(thread_status == Some("idle")
-        || allow_unloaded && thread_status == Some("notLoaded"))
+    if !(thread_status == Some("idle") || allow_unloaded && thread_status == Some("notLoaded"))
         || latest_id != Some(expected_turn)
         || expected_status.is_some_and(|status| latest_status != Some(status))
-        || turns
-            .iter()
-            .any(|turn| !terminal(turn["status"].as_str()))
+        || turns.iter().any(|turn| !terminal(turn["status"].as_str()))
     {
         return Err(format!(
             "provider history not confirmed: thread_status={thread_status:?}, latest_turn={latest_id:?}, latest_status={latest_status:?}; expected idle, turn={expected_turn:?}, terminal_status={expected_status:?}"
@@ -1265,7 +1267,10 @@ async fn confirm_idle_history(
     expected_turn: &str,
     expected_status: Option<&str>,
 ) -> Result<Value, String> {
-    let mut history = adapter.read_thread(thread).await.map_err(|e| e.to_string())?;
+    let mut history = adapter
+        .read_thread(thread)
+        .await
+        .map_err(|e| e.to_string())?;
     check_terminal_history(&history, path, expected_turn, expected_status, true)?;
     if history
         .pointer("/thread/status/type")
@@ -1277,7 +1282,10 @@ async fn confirm_idle_history(
             .resume_thread(thread.clone())
             .await
             .map_err(|e| format!("cannot confirm unloaded provider thread: {e}"))?;
-        history = adapter.read_thread(thread).await.map_err(|e| e.to_string())?;
+        history = adapter
+            .read_thread(thread)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     check_terminal_history(&history, path, expected_turn, expected_status, false)?;
     Ok(history)

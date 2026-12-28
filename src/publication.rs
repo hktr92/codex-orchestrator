@@ -186,13 +186,7 @@ pub async fn publish_task(root: &Path, task_id: &str) -> Result<(), String> {
     let _lock = RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?;
     let state = RepositoryState::open(&project.root).map_err(|e| e.to_string())?;
     let repository = GitRepository::discover(&project.root)?;
-    let prefix = task
-        .metadata
-        .id
-        .split('-')
-        .next()
-        .ok_or("invalid task")?
-        .to_ascii_lowercase();
+    let prefix = task.metadata.batch_key().to_ascii_lowercase();
     let branch = format!("batch/{prefix}");
     let checkout = repository.common_dir.parent().ok_or("missing checkout")?;
     let mut sibling = checkout

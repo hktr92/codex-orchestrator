@@ -402,15 +402,7 @@ fn evaluate_task(
         ));
     }
     if project.config.workspace.strategy == "batch-worktree" {
-        let branch = format!(
-            "batch/{}",
-            task.metadata
-                .id
-                .split('-')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        );
+        let branch = format!("batch/{}", task.metadata.batch_key().to_ascii_lowercase());
         if store.publication_pending(&branch)? {
             result.eligible = false;
             result
@@ -496,8 +488,8 @@ fn evaluate_task(
             .iter()
             .find(|candidate| candidate.metadata.id == *dependency)
             .ok_or_else(|| format!("unknown dependency {dependency}"))?;
-        let cross_prefix = task.metadata.id.split('-').next() != dep.metadata.id.split('-').next();
-        if !has_valid_evidence(project, dep, repository, &target, store, cross_prefix)? {
+        let cross_batch = task.metadata.batch_key() != dep.metadata.batch_key();
+        if !has_valid_evidence(project, dep, repository, &target, store, cross_batch)? {
             result.eligible = false;
             result.blocked_reasons.push(format!("dependency {dependency} lacks current successful evidence reachable from {target_ref}"));
         }
@@ -509,13 +501,7 @@ fn planned_workspace_path(project: &Project, task: &TaskSpec, repository: &Path)
     if project.config.workspace.strategy != "batch-worktree" {
         return repository.to_path_buf();
     }
-    let prefix = task
-        .metadata
-        .id
-        .split('-')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let prefix = task.metadata.batch_key().to_ascii_lowercase();
     let Ok(repo) = crate::workspace::GitRepository::discover(repository) else {
         return repository.to_path_buf();
     };
@@ -536,13 +522,7 @@ fn intended_ref(
         return Ok(format!("refs/heads/{branch}"));
     }
     if project.config.workspace.strategy == "batch-worktree" {
-        let prefix = task
-            .metadata
-            .id
-            .split('-')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let prefix = task.metadata.batch_key().to_ascii_lowercase();
         let batch = format!("refs/heads/batch/{prefix}");
         match resolve_ref(repository, &batch) {
             Ok(_) => return Ok(batch),
@@ -564,7 +544,7 @@ fn has_valid_evidence(
     repository: &Path,
     target: &str,
     store: &EvidenceStore,
-    cross_prefix: bool,
+    cross_batch: bool,
 ) -> Result<bool, String> {
     has_valid_evidence_inner(
         project,
@@ -572,7 +552,7 @@ fn has_valid_evidence(
         repository,
         target,
         store,
-        cross_prefix,
+        cross_batch,
         &mut BTreeSet::new(),
     )
 }
@@ -583,7 +563,7 @@ fn has_valid_evidence_inner(
     repository: &Path,
     target: &str,
     store: &EvidenceStore,
-    cross_prefix: bool,
+    cross_batch: bool,
     visiting: &mut BTreeSet<String>,
 ) -> Result<bool, String> {
     if !visiting.insert(task.metadata.id.clone()) {
@@ -632,7 +612,7 @@ fn has_valid_evidence_inner(
         {
             continue;
         }
-        if cross_prefix {
+        if cross_batch {
             let base_ref = format!("refs/heads/{}", project.config.base_branch);
             let remote_ref = format!(
                 "refs/remotes/{}/{}",
@@ -662,7 +642,7 @@ fn has_valid_evidence_inner(
                 .iter()
                 .find(|candidate| candidate.metadata.id == *dependency)
                 .ok_or_else(|| format!("unknown dependency {dependency}"))?;
-            let cross = task.metadata.id.split('-').next() != dep.metadata.id.split('-').next();
+            let cross = task.metadata.batch_key() != dep.metadata.batch_key();
             if !has_valid_evidence_inner(project, dep, repository, target, store, cross, visiting)?
             {
                 dependencies_valid = false;
@@ -789,6 +769,8 @@ mod tests {
             TaskSpec {
                 metadata: crate::project::TaskMetadata {
                     id: id.into(),
+                    batch: None,
+                    acceptance: vec![],
                     codex: crate::project::TaskCodex {
                         model: None,
                         effort: None,

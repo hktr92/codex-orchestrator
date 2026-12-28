@@ -530,3 +530,47 @@ async fn explicit_post_commit_retry_checks_durable_tree_and_keeps_failures() {
     );
     assert_eq!(fixture.state().count("validation_evidence").unwrap(), 1);
 }
+
+#[tokio::test]
+async fn named_acceptance_check_blocks_commit_even_when_standard_checks_pass() {
+    let f = Fixture::new("[]");
+    let spec = f.root.join("tasks/B1-0005.md");
+    let contents = std::fs::read_to_string(&spec).unwrap().replacen(
+        '{',
+        r#"{"acceptance":[{"criterion":"reject invalid input","command":["/bin/false"]}],"#,
+        1,
+    );
+    std::fs::write(&spec, contents).unwrap();
+    f.git(&["commit", "-am", "declare acceptance"]);
+    let report = f.run("cli-completed-change").await.unwrap();
+    let err = f
+        .admit_async(&report, &["src/generated.rs"])
+        .await
+        .unwrap_err();
+    assert!(err.contains("validation failed"), "{err}");
+    assert_eq!(f.head(), report.initial_head);
+    assert_eq!(f.state().count("validation_evidence").unwrap(), 0);
+}
+
+#[tokio::test]
+async fn changing_declared_indirect_input_invalidates_review() {
+    let f = Fixture::new("[]");
+    let path = f.root.join("orchestrator.toml");
+    let contents = std::fs::read_to_string(&path).unwrap().replace(
+        "[commands]",
+        "[commands]\nvalidation_inputs = [\"oracle.txt\"]",
+    );
+    std::fs::write(path, contents).unwrap();
+    let oracle = f.root.join("oracle.txt");
+    std::fs::write(&oracle, "original").unwrap();
+    f.git(&["add", "oracle.txt"]);
+    f.git(&["commit", "-am", "pin oracle"]);
+    let report = f.run("cli-completed-change").await.unwrap();
+    std::fs::write(&oracle, "modified").unwrap();
+    let err = f
+        .admit_async(&report, &["src/generated.rs", "oracle.txt"])
+        .await
+        .unwrap_err();
+    assert!(err.contains("policy changed"), "{err}");
+    assert_eq!(f.head(), report.initial_head);
+}

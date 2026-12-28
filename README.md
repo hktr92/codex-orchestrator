@@ -19,6 +19,34 @@ gh auth status
 
 Install the host outside the managed workspace. During self-hosting, keep the installed binary fixed until the next reviewed batch is merged and independently validated.
 
+## Task identity and checks
+
+Use `codex-orchestrator tasks show LEDGER-0001` to inspect the effective branch and checks. Use `--help` on any command for the clap-generated options. Unknown or repeated switches fail, except that validation accepts multiple `--scope` paths. Probe options that affect a model turn require `--live-turn`.
+
+A task ID has an uppercase ASCII key and a four-digit suffix. Keys start with a letter and may contain digits and single internal hyphens. The ID is at most 64 bytes. The filename must still start with that ID under the existing EPS naming rules.
+
+In batch-worktree mode, numbered batches such as `B3-0001` and `B12-0001` keep branches `batch/b3` and `batch/b12`. Other IDs default to one branch per task. Set the optional `batch` key to share a branch and draft PR across domains. Choose a fresh key for a new PR after closing or merging an earlier batch. The runner still refuses unsafe reuse. Batch keys follow the same uppercase key rules with a 64-byte limit. Changing a task's metadata changes its specification digest.
+
+Example frontmatter for a consumer using a locked Rust dependency follows.
+
+```json
+{
+  "id": "LEDGER-0001",
+  "batch": "WAVE-12",
+  "codex": {},
+  "depends_on": ["MONEY-0001"],
+  "preflight": [["cargo", "tree", "--locked", "--offline", "-p", "typed-money@1.2.0"]],
+  "validation": [["cargo", "test", "--locked"]],
+  "acceptance": [
+    {"criterion": "Reject mixed currencies", "command": ["cargo", "test", "--locked", "--test", "mixed_currencies"]}
+  ]
+}
+```
+
+- `depends_on` resolves local tasks only. For a separate producer repo, consume a reviewed release or pinned revision. Commit the lockfile and prepare the offline cache before running. For external artifacts, check a reviewed checksum manifest during preflight and validation. Preflight runs at execution time. Planning neither runs the commands nor schedules another repository.
+- Optional acceptance checks run in declaration order after ordinary validation. Each needs a unique nonblank criterion and a nonempty command. A failed command blocks validation. A zero exit code cannot prove that the right assertions ran. Review test coverage and any criteria expressed only in prose.
+- In the existing `[commands]` table of `orchestrator.toml`, set e.g. `validation_inputs = ["tests/oracle.json", "scripts/check-helper.sh"]` to include indirect files in the validation policy digest. Use repository-relative regular files without symlinks. Review changes to protected files separately. The runner does not infer a transitive dependency graph or provide an independent financial reviewer. Changing the config itself invalidates existing policy evidence. Leave the key absent on an active host until the migration is reviewed.
+
 ## Run a task
 
 Run commands from the primary checkout on the updated configured base branch. The project configuration is `orchestrator.toml`; canonical task specifications live in `tasks/`.
