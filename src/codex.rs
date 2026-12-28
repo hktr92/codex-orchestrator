@@ -5,6 +5,7 @@
 //! than add notifications. Missing fields remain `None`; resume may repeat totals.
 //! No subscription quota can be inferred from these token counts.
 
+use crate::preparation::PreparedWorkspace;
 use crate::{Event as WireEvent, Transport, TransportError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,10 +60,27 @@ impl RuntimePolicy {
             ApprovalMode::Unattended => "never",
         }
     }
-    fn sandbox_policy(&self) -> Value {
+    fn thread_config(&self, workspace: Option<&PreparedWorkspace>) -> Value {
+        match workspace {
+            Some(ws) => json!({"sandbox_workspace_write":{
+                 "network_access":self.network_access, "writable_roots":ws.writable_roots(),
+                 "exclude_slash_tmp":true, "exclude_tmpdir_env_var":true
+            }}),
+            None => json!({"sandbox_workspace_write":{"network_access":self.network_access}}),
+        }
+    }
+    fn sandbox_policy(&self, workspace: Option<&PreparedWorkspace>) -> Value {
+        if let Some(ws) = workspace {
+            return json!({"type":"workspaceWrite","networkAccess":self.network_access,
+                "writableRoots":ws.writable_roots(),"excludeSlashTmp":true,"excludeTmpdirEnvVar":true});
+        }
         json!({"type":"workspaceWrite", "networkAccess":self.network_access, "writableRoots":[self.cwd]})
     }
-    fn verify(&self, value: &Value) -> Result<(), AdapterError> {
+    fn verify(
+        &self,
+        value: &Value,
+        workspace: Option<&PreparedWorkspace>,
+    ) -> Result<(), AdapterError> {
         let approval = value.get("approvalPolicy").and_then(Value::as_str);
         if approval != Some(self.approval()) {
             return Err(AdapterError::PolicyConflict(format!(
@@ -104,6 +122,38 @@ impl RuntimePolicy {
                     "effective writableRoots is missing or malformed".into(),
                 )
             })?;
+        if let Some(ws) = workspace {
+            if expected != ws.cwd()
+                || sandbox["excludeSlashTmp"] != true
+                || sandbox["excludeTmpdirEnvVar"] != true
+            {
+                return Err(AdapterError::PolicyConflict(
+                    "scoped cwd or temporary directory exclusions changed".into(),
+                ));
+            }
+            let mut required: HashSet<_> = ws.writable_roots().iter().collect();
+            for entry in roots {
+                let path =
+                    PathBuf::from(entry.as_str().ok_or_else(|| {
+                        AdapterError::PolicyConflict("invalid scoped root".into())
+                    })?);
+                if !required.remove(&path)
+                    || !path.is_dir()
+                    || path.canonicalize().ok().as_ref() != Some(&path)
+                {
+                    return Err(AdapterError::PolicyConflict(format!(
+                        "unexpected or duplicate scoped root {}",
+                        path.display()
+                    )));
+                }
+            }
+            if !required.is_empty() {
+                return Err(AdapterError::PolicyConflict(
+                    "missing scoped writable root".into(),
+                ));
+            }
+            return Ok(());
+        }
         let mut implicit = Vec::new();
         if sandbox.get("excludeSlashTmp").and_then(Value::as_bool) != Some(true) {
             implicit.push(PathBuf::from("/tmp"));
@@ -245,6 +295,7 @@ pub enum RuntimeEvent {
 
 pub struct CodexAdapter {
     transport: Transport,
+    workspace: Option<PreparedWorkspace>,
     policy: RuntimePolicy,
     thread: Option<ThreadId>,
     active_turn: Option<TurnId>,
@@ -267,6 +318,7 @@ impl CodexAdapter {
         let transport = Transport::connect(config).await?;
         Ok(Self {
             transport,
+            workspace: None,
             policy,
             thread: None,
             active_turn: None,
@@ -278,6 +330,19 @@ impl CodexAdapter {
             input_blocked: false,
             effective_policy: None,
         })
+    }
+
+    /// Scoped transport seam. The host runner keeps multi-repository turns disabled
+    /// until filesystem isolation and admission have been independently verified.
+    pub async fn connect_prepared(
+        config: crate::TransportConfig,
+        mut policy: RuntimePolicy,
+        workspace: PreparedWorkspace,
+    ) -> Result<Self, AdapterError> {
+        policy.cwd = workspace.cwd().to_owned();
+        let mut adapter = Self::connect(config, policy).await?;
+        adapter.workspace = Some(workspace);
+        Ok(adapter)
     }
 
     pub fn thread_id(&self) -> Option<&ThreadId> {
@@ -309,7 +374,7 @@ impl CodexAdapter {
             "model": self.policy.model,
             "sandbox":"workspace-write",
             "approvalPolicy":self.policy.approval(),
-            "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
+            "config":self.policy.thread_config(self.workspace.as_ref())
         });
         // Set the guard before awaiting: dropping this future must not unlock a possibly sent start.
         self.uncertain = true;
@@ -326,7 +391,7 @@ impl CodexAdapter {
                 return Err(error.into());
             }
         };
-        if let Err(error) = self.policy.verify(&result) {
+        if let Err(error) = self.policy.verify(&result, self.workspace.as_ref()) {
             self.uncertain = true;
             return Err(error);
         }
@@ -354,24 +419,34 @@ impl CodexAdapter {
             ));
         }
         self.uncertain = true;
-        let result = match self.transport.request("thread/resume", json!({
-            "threadId":thread_id.0, "cwd":self.policy.cwd, "model":self.policy.model,
-            "excludeTurns":false,
-            "sandbox":"workspace-write", "approvalPolicy":self.policy.approval(),
-            "config":{"sandbox_workspace_write":{"network_access":self.policy.network_access}}
-        })).await {
+        let result = match self
+            .transport
+            .request(
+                "thread/resume",
+                json!({
+                    "threadId":thread_id.0, "cwd":self.policy.cwd, "model":self.policy.model,
+                    "excludeTurns":false,
+                    "sandbox":"workspace-write", "approvalPolicy":self.policy.approval(),
+                    "config":self.policy.thread_config(self.workspace.as_ref())
+                }),
+            )
+            .await
+        {
             Ok(result) => result,
             Err(error) if error.outcome_unknown => {
                 self.thread = Some(thread_id.clone());
                 self.uncertain = true;
-                return Err(AdapterError::UnknownOutcome(format!("thread/resume outcome unknown for {}: {error}", thread_id.0)));
+                return Err(AdapterError::UnknownOutcome(format!(
+                    "thread/resume outcome unknown for {}: {error}",
+                    thread_id.0
+                )));
             }
             Err(error) => {
                 self.uncertain = false;
                 return Err(error.into());
             }
         };
-        if let Err(error) = self.policy.verify(&result) {
+        if let Err(error) = self.policy.verify(&result, self.workspace.as_ref()) {
             self.thread = Some(thread_id);
             self.uncertain = true;
             return Err(error);
@@ -473,7 +548,7 @@ impl CodexAdapter {
         let mut params = json!({
             "threadId":thread_id.0, "input":[{"type":"text","text":prompt}], "cwd":self.policy.cwd,
             "model":self.policy.model, "effort":effort, "approvalPolicy":self.policy.approval(),
-            "sandboxPolicy":self.policy.sandbox_policy()
+            "sandboxPolicy":self.policy.sandbox_policy(self.workspace.as_ref())
         });
         if let Some(schema) = output_schema {
             params["outputSchema"] = schema;
@@ -936,7 +1011,7 @@ impl CodexAdapter {
                         "thread settings update has no matching thread identity".into(),
                     ));
                 }
-                if let Err(error) = self.policy.verify(&effective) {
+                if let Err(error) = self.policy.verify(&effective, self.workspace.as_ref()) {
                     self.uncertain = true;
                     self.unresolved_protocol = true;
                     return Err(error);

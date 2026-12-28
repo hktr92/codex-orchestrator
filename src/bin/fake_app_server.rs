@@ -312,6 +312,27 @@ fn main() {
                         json!([])
                     };
                     let mut result = json!({"thread":{"id":thread_id,"status":thread_status,"turns":history},"cwd":cwd,"approvalPolicy":approval,"sandbox":{"type":"workspaceWrite","networkAccess":network,"writableRoots":roots}});
+                    if mode.starts_with("adapter-scoped") {
+                        let cfg = &message["params"]["config"]["sandbox_workspace_write"];
+                        let sandbox = &mut result["sandbox"];
+                        sandbox["writableRoots"] = cfg["writable_roots"].clone();
+                        sandbox["excludeSlashTmp"] = cfg["exclude_slash_tmp"].clone();
+                        sandbox["excludeTmpdirEnvVar"] = cfg["exclude_tmpdir_env_var"].clone();
+                        match mode.as_str() {
+                            "adapter-scoped-extra" => sandbox["writableRoots"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!(std::env::current_dir().unwrap().parent().unwrap())),
+                            "adapter-scoped-missing" => {
+                                sandbox["writableRoots"].as_array_mut().unwrap().pop();
+                            }
+                            "adapter-scoped-tmp" => sandbox["excludeSlashTmp"] = json!(false),
+                            "adapter-scoped-duplicate" => {
+                                sandbox["writableRoots"][1] = sandbox["writableRoots"][0].clone();
+                            }
+                            _ => {}
+                        }
+                    }
                     if mode == "adapter-policy-missing" {
                         result.as_object_mut().unwrap().remove("cwd");
                     }
@@ -321,6 +342,16 @@ fn main() {
                     json!({"id":id,"result":{"thread":{"id":message["params"]["threadId"]},"turns":[]}}),
                 ),
                 "turn/start" => {
+                    if mode == "adapter-scoped" {
+                        let cwd = std::env::current_dir().unwrap();
+                        let sandbox = &message["params"]["sandboxPolicy"];
+                        assert_eq!(
+                            sandbox["writableRoots"],
+                            json!([cwd, cwd.parent().unwrap().join("api")])
+                        );
+                        assert_eq!(sandbox["excludeSlashTmp"], true);
+                        assert_eq!(sandbox["excludeTmpdirEnvVar"], true);
+                    }
                     adapter_turn_count += 1;
                     let turn_id = if adapter_turn_count == 1 {
                         "turn_fixture".to_owned()

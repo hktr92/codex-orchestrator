@@ -105,6 +105,43 @@ sandbox isolation or approve a revision. Scheduling, agent execution, state
 operations and publication remain disabled for registered projects until
 multi-repository isolation and recovery are implemented.
 
+## Prepare a multi-repository workspace offline
+
+Run from a trusted project with a repositories table. Choose a **new**
+directory under an existing private parent outside Git checkouts and the
+project. This command writes files, acquires repository locks and registers
+detached worktrees. It starts no model, opens no runtime database and pushes
+nothing.
+
+```sh
+codex-orchestrator project prepare --task UI-0001 --destination ../review-ui-01
+```
+
+- The first target becomes the working directory. Every target is a sibling
+  checkout at its inspected HEAD. Add `--independent-clones` when sharing Git
+  metadata is unacceptable. This uses local clones with independent object
+  stores and removes the origin remote. The host never silently changes mode.
+- Context directories contain read-only copies of committed blobs without
+  Git metadata. Uncommitted files are excluded. Export attributes, checkout
+  filters and executable bits are not applied to snapshots. Symlinks, nested
+  gitlinks and submodule revision drift in participating repos stop preparation.
+- The host acquires locks in Git common-directory order and releases them when
+  preparation exits. The JSON summary and `.orchestrator.json` identify the task,
+  spec digest, revisions and paths. These are inspection records only. Use a
+  fresh destination for each attempt. A failed operation may leave a partial
+  directory and registered worktrees. Inspect retained files before cleanup.
+  Remove each clean linked worktree with `git -C SOURCE worktree remove TARGET`.
+  Preserve any edits first. For disposable context copies, restore owner write
+  permission on their directories before removing them.
+
+The scoped adapter requests exactly the target roots with both temporary
+directory exemptions disabled. Fake-server tests exercise the protocol.
+Filesystem modes alone cannot enforce isolation against the owner. Linked
+worktrees share Git metadata, and workspace-write does not restrict all reads.
+The host still rejects multi-repository `run` and `next`. Before enabling them,
+verify actual write denial for context, parent, temporary directories and Git
+metadata on a supported host, then implement scoped admission and recovery.
+
 ## Run a task
 
 Run commands from the primary checkout on the updated configured base branch. The project configuration is `orchestrator.toml`; canonical task specifications live in `tasks/`.

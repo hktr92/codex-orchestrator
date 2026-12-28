@@ -130,6 +130,28 @@ async fn run(cli: Cli) -> Outcome {
         } => return run_logs(root, execution, task, limit),
         Sessions { task } => return run_sessions_inspection(root, task),
         Project {
+            action:
+                Some(ProjectAction::Prepare {
+                    task,
+                    destination,
+                    independent_clones,
+                }),
+        } => {
+            use codex_orchestrator::preparation::{PreparedWorkspace, TargetMode};
+            let mode = if independent_clones {
+                TargetMode::IndependentClone
+            } else {
+                TargetMode::Worktree
+            };
+            let workspace = PreparedWorkspace::prepare(&root, &task, &destination, mode)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                  "workspace":workspace,"cwd":workspace.cwd(),"agent_started":false
+                }))?
+            );
+        }
+        Project {
             action: Some(ProjectAction::Show),
         } => return run_inspection(root, None),
         Tasks {
