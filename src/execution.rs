@@ -90,7 +90,7 @@ fn make_prompt(task: &TaskSpec, instructions: &[u8]) -> Result<String, String> {
     ))
 }
 
-fn effort_supported(model: &controls::ModelInfo, effort: &str) -> bool {
+pub(crate) fn effort_supported(model: &controls::ModelInfo, effort: &str) -> bool {
     let Some(efforts) = model.supported_reasoning_efforts.as_ref() else {
         return false;
     };
@@ -111,7 +111,7 @@ fn usage_snapshot(value: Option<&crate::codex::UsageBreakdown>) -> UsageSnapshot
     })
 }
 
-fn safe_rate_limit_observation(value: &Value) -> Value {
+pub(crate) fn safe_rate_limit_observation(value: &Value) -> Value {
     fn filter(value: &Value, depth: usize) -> Value {
         if depth > 5 {
             return Value::Null;
@@ -123,6 +123,7 @@ fn safe_rate_limit_observation(value: &Value) -> Value {
                     "limit",
                     "remaining",
                     "usedpercent",
+                    "windowdurationmins",
                     "resetsat",
                     "resetat",
                     "resetafterseconds",
@@ -196,6 +197,14 @@ pub async fn run_with_progress(
     options: RunOptions,
     show_progress: bool,
 ) -> Result<RunReport, String> {
+    scoped(options, show_progress, None).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scoped(
+    options: RunOptions,
+    show_progress: bool,
+    dispatch: Option<&crate::queue::Dispatch<'_>>,
+) -> Result<RunReport, String> {
     let mut progress = Progress::new(show_progress);
     progress.phase(format!("Preparing {}", options.task_id));
     let project = Project::load(&options.project_root)?;
@@ -212,8 +221,11 @@ pub async fn run_with_progress(
     )?;
 
     let repository = GitRepository::discover(&project.root)?;
-    let _lock =
-        RepositoryState::lock_repository(&project.root).map_err(|error| error.to_string())?;
+    let _lock = if dispatch.is_none() {
+        Some(RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let evidence = crate::scheduler::EvidenceStore::open(&project.root)?;
     crate::scheduler::require_ready(&project, &task.metadata.id, &project.root, None, &evidence)?;
     let lock_state = RepositoryState::open(&project.root).map_err(|error| error.to_string())?;
@@ -245,6 +257,7 @@ pub async fn run_with_progress(
         );
     }
     workspace.verify_task_spec(&project, task)?;
+    task.metadata.verify_oracles(&workspace.path)?;
     progress.phase("Running preflight");
     let preflight = run_preflight(
         &workspace,
@@ -288,9 +301,10 @@ pub async fn run_with_progress(
         Duration::from_secs(project.config.runtime.request_timeout_seconds);
     probe_config.shutdown_timeout =
         Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
-    let (_compatibility, capabilities) = controls::check_compatibility(probe_config, version)
-        .await
-        .map_err(|error| format!("runtime compatibility check failed: {error}"))?;
+    let (_compatibility, capabilities) =
+        controls::check_compatibility(probe_config, version.clone())
+            .await
+            .map_err(|error| format!("runtime compatibility check failed: {error}"))?;
     let model = capabilities
         .models
         .iter()
@@ -303,10 +317,20 @@ pub async fn run_with_progress(
         ));
     }
     workspace.verify_task_spec(&project, task)?;
+    task.metadata.verify_oracles(&workspace.path)?;
     if crate::validation::policy_digest(&workspace.path, &effective.validation, command_timeout)?
         != validation_policy
     {
         return Err("validation policy changed before runtime start".into());
+    }
+    if let Some(q) = dispatch {
+        q.probe(
+            &capabilities,
+            &effective,
+            &task.sha256,
+            &validation_policy,
+            &version,
+        )?;
     }
     progress.phase(format!(
         "Runtime compatible: {} / {}",
@@ -425,12 +449,22 @@ pub async fn run_with_progress(
         .create_provider_turn(&turn_record_id, &session_id, 1, None)
         .map_err(|error| error.to_string())?;
 
+    if let Some(q) = dispatch {
+        q.reserve(
+            &state,
+            &execution_id,
+            &attempt_id,
+            &effective,
+            &capabilities,
+        )?;
+    }
     execute_attempt(
         &options,
         &project,
         &mut state,
         report_context,
         AttemptPlan {
+            structured: dispatch.is_some(),
             execution_id,
             attempt_id,
             session_id,
@@ -445,6 +479,7 @@ pub async fn run_with_progress(
 }
 
 struct AttemptPlan {
+    structured: bool,
     execution_id: String,
     attempt_id: String,
     session_id: String,
@@ -463,6 +498,7 @@ async fn execute_attempt(
     progress: &mut Progress,
 ) -> Result<RunReport, String> {
     let AttemptPlan {
+        structured,
         execution_id,
         attempt_id,
         session_id,
@@ -471,6 +507,13 @@ async fn execute_attempt(
         interactive,
         resume,
     } = plan;
+    let prompt = if structured {
+        format!(
+            "{prompt}\nReturn a version 1 final JSON report matching outputSchema. Use implemented only for finished work with empty remaining, incomplete with specific remaining work, or needs_input, blocked or failed. Checks are claims only."
+        )
+    } else {
+        prompt
+    };
     let workspace = report_context.workspace;
     let effective = report_context.effective;
     let provider_policy = RuntimePolicy {
@@ -600,7 +643,11 @@ async fn execute_attempt(
         provider_session_id.as_deref().unwrap_or("unknown")
     ));
     let turn_id = match adapter
-        .start_turn(&prompt, Some(&effective.effort), None)
+        .start_turn(
+            &prompt,
+            Some(&effective.effort),
+            structured.then(crate::outcome::schema),
+        )
         .await
     {
         Ok(turn) => {
@@ -661,6 +708,13 @@ async fn execute_attempt(
     let mut last_usage = UsageSnapshot::default();
     let mut cumulative_usage = UsageSnapshot::default();
     let mut unresolved_critical = false;
+    use crate::outcome::Report;
+    let mut worker = if structured {
+        Report::Missing
+    } else {
+        Report::Unsupported
+    };
+    let mut final_item = crate::outcome::FinalItem::default();
     let mut provider_terminal = None;
     let idle_timeout = Duration::from_secs(project.config.runtime.turn_idle_timeout_seconds);
     let deadline = tokio::time::Instant::now()
@@ -737,6 +791,20 @@ async fn execute_attempt(
                     .record_turn_usage(&turn_record_id, &last_usage, &cumulative_usage)
                     .map_err(|error| error.to_string())?;
             }
+            Ok(Ok(Some(RuntimeEvent::Metadata {
+                method,
+                thread_id,
+                turn_id: item_turn,
+                raw,
+            }))) if structured && method == "item/completed" => {
+                if thread_id.as_ref().map(|t| t.0.as_str()) != provider_session_id.as_deref()
+                    || item_turn.as_ref() != Some(&turn_id)
+                {
+                    unresolved_critical = true;
+                } else {
+                    final_item.observe(&raw["item"]);
+                }
+            }
             Ok(Ok(Some(RuntimeEvent::Metadata { method, raw, .. })))
                 if method == "account/rateLimits/updated" =>
             {
@@ -772,6 +840,9 @@ async fn execute_attempt(
                 if result.id != turn_id {
                     unresolved_critical = true;
                     continue;
+                }
+                if structured {
+                    worker = final_item.finish(&result.raw, &turn_id.0);
                 }
                 provider_terminal = Some(result.status.clone());
                 break match result.status {
@@ -873,6 +944,14 @@ async fn execute_attempt(
     state
         .transition_attempt(&attempt_id, attempt_status)
         .map_err(|error| error.to_string())?;
+    let outcome_name = match &outcome {
+        AgentOutcome::CompletedUnvalidated => "completed_unvalidated",
+        AgentOutcome::Failed(_) => "failed",
+        AgentOutcome::Interrupted => "interrupted",
+        AgentOutcome::Unknown(_) => "unknown",
+        AgentOutcome::BlockedInput => "blocked_input",
+    };
+    state.connection().execute("INSERT INTO host_outcomes(attempt,execution,version,disposition,report,candidate,spec,policy,initial_head,session,thread,turn) VALUES (?1,?2,1,?3,?4,?5,?6,?7,?8,?9,?10,?11)", rusqlite::params![attempt_id,execution_id,outcome_name,serde_json::to_string(&worker).map_err(|e|e.to_string())?,candidate,report_context.task.sha256,report_context.validation_policy_sha256,workspace.head,session_id,provider_session_id,turn_id.0]).map_err(|e|e.to_string())?;
     if let Some(candidate) = candidate {
         state
             .complete_candidate(&execution_id, &candidate)
@@ -882,13 +961,6 @@ async fn execute_attempt(
             .transition_execution(&execution_id, execution_status)
             .map_err(|error| error.to_string())?;
     }
-    let outcome_name = match &outcome {
-        AgentOutcome::CompletedUnvalidated => "completed_unvalidated",
-        AgentOutcome::Failed(_) => "failed",
-        AgentOutcome::Interrupted => "interrupted",
-        AgentOutcome::Unknown(_) => "unknown",
-        AgentOutcome::BlockedInput => "blocked_input",
-    };
     let outcome_detail = match &outcome {
         AgentOutcome::Failed(message) | AgentOutcome::Unknown(message) => Some(message.as_str()),
         _ => None,
@@ -1321,10 +1393,37 @@ pub async fn recover_attempt_with_progress(
     abandon_reason: Option<&str>,
     show_progress: bool,
 ) -> Result<Option<RunReport>, String> {
+    recover_scoped(
+        root,
+        execution_id,
+        codex_executable,
+        digest,
+        resume,
+        abandon_reason,
+        show_progress,
+        None,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recover_scoped(
+    root: &Path,
+    execution_id: &str,
+    codex_executable: PathBuf,
+    digest: &str,
+    resume: bool,
+    abandon_reason: Option<&str>,
+    show_progress: bool,
+    dispatch: Option<&crate::queue::Dispatch<'_>>,
+) -> Result<Option<RunReport>, String> {
     let mut progress = Progress::new(show_progress);
     progress.phase(format!("Checking recovery for {execution_id}"));
     let project = Project::load(root)?;
-    let _lock = RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?;
+    let _lock = if dispatch.is_none() {
+        Some(RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let mut state = RepositoryState::open(&project.root).map_err(|e| e.to_string())?;
     let context = state
         .recovery_context(execution_id)
@@ -1389,8 +1488,10 @@ pub async fn recover_attempt_with_progress(
         serde_json::from_str(&context.policy_snapshot).map_err(|e| e.to_string())?;
     let model = policy["model"].as_str().ok_or("stored model missing")?;
     let effort = policy["effort"].as_str().ok_or("stored effort missing")?;
+    let effort = dispatch.and_then(|q| q.effort()).unwrap_or(effort);
     let effective = project.effective(task, Some(model), Some(effort))?;
     let seconds = project.config.runtime.command_timeout_seconds;
+    task.metadata.verify_oracles(&path)?;
     let policy_hash =
         crate::validation::policy_digest(&project.root, &effective.validation, seconds)?;
     if policy["validation_policy_sha256"].as_str() != Some(policy_hash.as_str())
@@ -1484,7 +1585,7 @@ pub async fn recover_attempt_with_progress(
     probe.startup_timeout = Duration::from_secs(project.config.runtime.startup_timeout_seconds);
     probe.request_timeout = Duration::from_secs(project.config.runtime.request_timeout_seconds);
     probe.shutdown_timeout = Duration::from_secs(project.config.runtime.shutdown_timeout_seconds);
-    let (_, capabilities) = controls::check_compatibility(probe, version)
+    let (_, capabilities) = controls::check_compatibility(probe, version.clone())
         .await
         .map_err(|e| e.to_string())?;
     if !capabilities.models.iter().any(|m| {
@@ -1492,6 +1593,15 @@ pub async fn recover_attempt_with_progress(
             && effort_supported(m, &effective.effort)
     }) {
         return Err("stored model or effort is unavailable".into());
+    }
+    if let Some(q) = dispatch {
+        q.probe(
+            &capabilities,
+            &effective,
+            &task.sha256,
+            &policy_hash,
+            &version,
+        )?;
     }
     if crate::validation::candidate_digest(&path)? != digest
         || git_text(&path, &["rev-parse", "HEAD"])? != context.initial_head
@@ -1523,12 +1633,16 @@ pub async fn recover_attempt_with_progress(
         validation_timeout_seconds: seconds,
         validation_policy_sha256: &policy_hash,
     };
+    if let Some(q) = dispatch {
+        q.reserve(&state, execution_id, &attempt_id, &effective, &capabilities)?;
+    }
     execute_attempt(
         &options,
         &project,
         &mut state,
         report_context,
         AttemptPlan {
+            structured: dispatch.is_some(),
             execution_id: execution_id.to_owned(),
             attempt_id,
             session_id,

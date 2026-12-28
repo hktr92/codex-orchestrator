@@ -488,3 +488,45 @@ async fn imported_merged_prerequisite_requires_explicit_historical_revalidation(
     assert_eq!(state.count("historical_evidence").unwrap(), 1);
     assert_eq!(fs::read(source).unwrap(), before);
 }
+
+#[test]
+fn changed_requirements_need_owner_admission_bound_to_current_head() {
+    let f = Fixture::new("existing-checkout");
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.record_validated(&f.project(), "B1-0001", &base);
+    let spec = f.root.join("tasks/B1-0001.md");
+    fs::write(
+        &spec,
+        fs::read_to_string(&spec).unwrap() + "\nRevised requirements.\n",
+    )
+    .unwrap();
+    f.git(&["commit", "-am", "revision"]);
+    let plan = f.plan(None);
+    let r = &plan.tasks["B1-0001"];
+    assert!(r.revision_required && !r.eligible);
+    assert!(scheduler::admit_revision(&f.root, "B1-0001", &r.spec, &r.policy, &base).is_err());
+    scheduler::admit_revision(&f.root, "B1-0001", &r.spec, &r.policy, &r.target_head).unwrap();
+    assert!(f.plan(None).tasks["B1-0001"].eligible);
+    f.git(&["commit", "--allow-empty", "-m", "head moved"]);
+    assert!(f.plan(None).tasks["B1-0001"].revision_required);
+}
+#[test]
+fn retired_batch_diagnostics_follow_integrated_evidence() {
+    let f = Fixture::new("batch-worktree");
+    f.git(&["branch", "batch/b1"]);
+    f.git(&["commit", "--allow-empty", "-m", "integrated"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    f.record_validated(&f.project(), "B1-0001", &head);
+    let plan = f.plan(None);
+    let r = &plan.tasks["B1-0001"];
+    assert!(r.validated);
+    assert_eq!(r.target_ref, "refs/heads/main");
+    assert_eq!(r.target_head, head);
+    assert!(
+        !r.blocked_reasons
+            .iter()
+            .any(|s| s.contains("not an ancestor"))
+    );
+    assert_eq!(plan.next.as_deref(), Some("B2-0001"));
+    assert!(!f.plan(Some("batch/b1")).tasks["B1-0001"].validated);
+}

@@ -2,7 +2,7 @@
 
 A local-first, specification-driven engineering orchestrator built in Rust. Codex App Server is the first agent runtime. The host manages task selection, workspaces, execution history, independent validation and Git publication; the coding agent implements the selected task.
 
-**Development status:** v0.1 in development. B0–B2 merged; B3 queued for self-hosted implementation. The historical migration and scheduler cutover gate passed. Live native task execution and GitHub publication are the next owner verification step.
+**Development status:** v0.1 in development. B0–B2 merged. [B3 supervision and executable criteria](docs/supervision.md) are available for offline review and owner smoke testing. The historical migration and scheduler cutover gate passed. Live native task execution and GitHub publication are the next owner verification step.
 
 ## Install
 

@@ -110,8 +110,12 @@ pub async fn revalidate(
             return Err("isolated spec or policy differs".into());
         }
         let mut commands = Vec::new();
-        for argv in &effective.validation {
+        let offset=effective.validation.len()-task.metadata.acceptance.len();
+        for (i,argv) in effective.validation.iter().enumerate() {
+            task.metadata.verify_oracles(&path)?;
             let report = crate::preflight::run_command(argv,&path,Duration::from_secs(seconds)).await;
+            if i>=offset && let Some(expected)=&task.metadata.acceptance[i-offset].expected_stdout && report.stdout!=*expected{return Err("historical acceptance output mismatch".into());}
+            task.metadata.verify_oracles(&path)?;
             if report.status != Some(0) || report.error.is_some() {
                 return Err(format!("historical validation failed: {report:?}"));
             }

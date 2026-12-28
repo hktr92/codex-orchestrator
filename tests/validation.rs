@@ -574,3 +574,34 @@ async fn changing_declared_indirect_input_invalidates_review() {
     assert!(err.contains("policy changed"), "{err}");
     assert_eq!(f.head(), report.initial_head);
 }
+
+#[tokio::test]
+async fn zero_exit_wrong_answer_and_modified_oracle_fail_independently() {
+    use sha2::{Digest, Sha256};
+    for (expected, mutate) in [("42", false), ("41", true), ("41", false)] {
+        let f = Fixture::new("[]");
+        let spec = f.root.join("tasks/B1-0005.md");
+        let oracle = f.root.join("fixture.txt");
+        std::fs::write(&oracle, "41").unwrap();
+        let check = serde_json::json!({"criterion":"amount in minor units","command":["/bin/cat","fixture.txt"],"expected_stdout":expected,"oracles":{"fixture.txt":format!("{:x}",Sha256::digest("41"))}});
+        let contents = std::fs::read_to_string(&spec).unwrap().replacen(
+            '{',
+            &format!("{{\"acceptance\":[{check}],"),
+            1,
+        );
+        std::fs::write(&spec, contents).unwrap();
+        f.git(&["add", "fixture.txt"]);
+        f.git(&["commit", "-am", "pin expected result"]);
+        let report = f.run("cli-completed-change").await.unwrap();
+        if mutate {
+            std::fs::write(oracle, "42").unwrap();
+        }
+        let result = f.admit_async(&report, &["src/generated.rs"]).await;
+        if expected == "42" || mutate {
+            assert!(result.is_err());
+            assert_eq!(f.head(), report.initial_head);
+        } else {
+            result.unwrap();
+        }
+    }
+}
