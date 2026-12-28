@@ -1,8 +1,9 @@
 //! Read-only project configuration and canonical EPS task discovery.
+use crate::repositories::{Checkout, Repositories, Scope};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -11,6 +12,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub schema_version: u32,
+    pub repositories: Option<Repositories>,
     pub tasks_dir: String,
     pub base_branch: String,
     pub remote: String,
@@ -74,6 +76,10 @@ fn default_turn_timeout() -> u64 {
 pub struct TaskMetadata {
     pub id: String,
     pub batch: Option<String>,
+    #[serde(default, deserialize_with = "declared_targets")]
+    pub targets: Option<Vec<String>>,
+    #[serde(default)]
+    pub context: Vec<String>,
     #[serde(default)]
     pub acceptance: Vec<AcceptanceCheck>,
     pub codex: TaskCodex,
@@ -102,6 +108,7 @@ pub struct TaskSpec {
 }
 #[derive(Clone, Debug)]
 pub struct Project {
+    pub inventory: Option<BTreeMap<String, Checkout>>,
     pub root: PathBuf,
     pub config: ProjectConfig,
     pub tasks: Vec<TaskSpec>,
@@ -143,6 +150,20 @@ fn safe_relative_path(s: &str) -> bool {
         && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 impl ProjectConfig {
+    pub fn require_single_repository(root: &Path) -> Result<(), String> {
+        Self::read(root, false).map(|_| ())
+    }
+    fn read(root: &Path, inspection: bool) -> Result<Self, String> {
+        let config_path = root.join("orchestrator.toml");
+        let text =
+            fs::read_to_string(&config_path).map_err(|e| format!("read orchestrator.toml: {e}"))?;
+        let config = Self::parse(&text)?;
+        if config.repositories.is_some() && !inspection {
+            return Err("multi-repository projects are inspection-only until isolated execution is available; use project show or tasks show".into());
+        }
+        Ok(config)
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let c: Self =
             toml::from_str(text).map_err(|e| format!("invalid orchestrator.toml: {e}"))?;
@@ -206,17 +227,25 @@ impl ProjectConfig {
 }
 impl Project {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, String> {
+        Self::read(root.as_ref(), false)
+    }
+    /// Only inventory and specification inspection may read a multi-repository project.
+    pub fn inspect(root: impl AsRef<Path>) -> Result<Self, String> {
+        Self::read(root.as_ref(), true)
+    }
+    fn read(root: &Path, inspection: bool) -> Result<Self, String> {
         let root = root
-            .as_ref()
             .canonicalize()
             .map_err(|e| format!("invalid project root: {e}"))?;
         if !root.is_dir() {
             return Err("project root must be a directory".into());
         }
-        let config_path = root.join("orchestrator.toml");
-        let text =
-            fs::read_to_string(&config_path).map_err(|e| format!("read orchestrator.toml: {e}"))?;
-        let config = ProjectConfig::parse(&text)?;
+        let config = ProjectConfig::read(&root, inspection)?;
+        let inventory = config
+            .repositories
+            .as_ref()
+            .map(|repos| repos.discover(&root))
+            .transpose()?;
         let tasks_path = root
             .join(&config.tasks_dir)
             .canonicalize()
@@ -250,6 +279,7 @@ impl Project {
             let bytes =
                 fs::read(&path).map_err(|e| format!("read task {}: {e}", path.display()))?;
             let metadata = parse_task(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Scope::resolve(&metadata, inventory.as_ref())?;
             let filename = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -296,6 +326,7 @@ impl Project {
         Ok(Self {
             root,
             config,
+            inventory,
             tasks,
         })
     }
@@ -340,6 +371,12 @@ impl Project {
                 .collect(),
         })
     }
+}
+// Explicit null must not be interpreted as implicit authorization of root.
+fn declared_targets<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
 }
 pub fn parse_task(bytes: &[u8]) -> Result<TaskMetadata, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "task must be UTF-8".to_owned())?;

@@ -60,6 +60,7 @@ pub fn request_from_state(
         .as_ref()
         .canonicalize()
         .map_err(|error| format!("resolve project root: {error}"))?;
+    crate::project::ProjectConfig::require_single_repository(&project_root)?;
     let _lock =
         RepositoryState::lock_repository(&project_root).map_err(|error| error.to_string())?;
     let state = RepositoryState::open(&project_root).map_err(|error| error.to_string())?;
@@ -498,6 +499,7 @@ pub async fn admit_validate_commit(
         .map_err(|error| format!("resolve project root: {error}"))?;
     // Resolve the authoritative execution and re-read it under the same lock used
     // by execution. Caller-supplied requests are not trusted as evidence.
+    crate::project::ProjectConfig::require_single_repository(&project_root)?;
     let _lock =
         RepositoryState::lock_repository(&project_root).map_err(|error| error.to_string())?;
     let mut state = RepositoryState::open(&project_root).map_err(|error| error.to_string())?;

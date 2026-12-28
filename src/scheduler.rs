@@ -770,6 +770,8 @@ mod tests {
                 metadata: crate::project::TaskMetadata {
                     id: id.into(),
                     batch: None,
+                    targets: None,
+                    context: vec![],
                     acceptance: vec![],
                     codex: crate::project::TaskCodex {
                         model: None,

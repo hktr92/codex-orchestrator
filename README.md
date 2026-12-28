@@ -47,6 +47,64 @@ Example frontmatter for a consumer using a locked Rust dependency follows.
 - Optional acceptance checks run in declaration order after ordinary validation. Each needs a unique nonblank criterion and a nonempty command. A failed command blocks validation. A zero exit code cannot prove that the right assertions ran. Review test coverage and any criteria expressed only in prose.
 - In the existing `[commands]` table of `orchestrator.toml`, set e.g. `validation_inputs = ["tests/oracle.json", "scripts/check-helper.sh"]` to include indirect files in the validation policy digest. Use repository-relative regular files without symlinks. Review changes to protected files separately. The runner does not infer a transitive dependency graph or provide an independent financial reviewer. Changing the config itself invalidates existing policy evidence. Leave the key absent on an active host until the migration is reviewed.
 
+## Inspect a multi-repository project
+
+Optional, read-only preview. Keep the existing schema v1 settings and add one
+of the tables below to a separate test configuration. Adding a table to a live
+project changes its validation policy and disables execution.
+
+A project directory can contain `orchestrator.toml` and `tasks/` without being
+a Git checkout. Relative member paths may also point to sibling checkouts.
+Only use trusted configuration. Each member must resolve to a distinct Git
+checkout root with a commit. Aliases, linked worktrees of the same repository
+and overlapping member roots are rejected.
+
+```toml
+[repositories]
+discovery = "explicit"
+[repositories.members.ui]
+path = "ui"
+[repositories.members.api]
+path = "api"
+```
+
+For a Git superproject, list initialized direct submodule paths instead.
+Names accept ASCII letters, digits, underscores and hyphens. The committed
+gitlinks in the parent HEAD determine the expected revisions. Inspection
+reports a mismatch as `drift=true` and never fetches or updates submodules.
+
+```toml
+[repositories]
+discovery = "submodules"
+include = ["ui", "api"]
+```
+
+Add these fields to the task's existing JSON frontmatter.
+
+```json
+{
+  "targets": ["ui"],
+  "context": ["api"]
+}
+```
+
+Targets declare intended write access. Context lists read-only inputs. A
+registered project requires at least one target. Names must be registered and
+unique across both lists. Without a repositories table, omitted targets still
+mean `["root"]`. An explicit empty list or null is invalid. The task source
+can reside in a member under the project root using e.g. `tasks_dir = "docs/tasks"`.
+
+```sh
+codex-orchestrator project show
+codex-orchestrator tasks list
+codex-orchestrator tasks show UI-0001
+```
+
+These commands inspect local configuration and checkouts. They do not prove
+sandbox isolation or approve a revision. Scheduling, agent execution, state
+operations and publication remain disabled for registered projects until
+multi-repository isolation and recovery are implemented.
+
 ## Run a task
 
 Run commands from the primary checkout on the updated configured base branch. The project configuration is `orchestrator.toml`; canonical task specifications live in `tasks/`.

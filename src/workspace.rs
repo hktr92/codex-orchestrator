@@ -47,7 +47,7 @@ fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
         .output()
         .map_err(|e| format!("spawn git {}: {e}", args.join(" ")))
 }
-fn git_text(path: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git_text(path: &Path, args: &[&str]) -> Result<String, String> {
     let output = git(path, args)?;
     if !output.status.success() {
         return Err(format!(
