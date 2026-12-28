@@ -52,6 +52,26 @@ async fn run(cli: Cli) -> Outcome {
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
     match command {
+        RunQueue {
+            id,
+            policy,
+            codex,
+            dry_run,
+        } => println!(
+            "{}",
+            codex_orchestrator::queue::run(&root, &id, &policy, codex, dry_run).await?
+        ),
+        QueueStatus { id } => println!("{}", codex_orchestrator::queue::status(&root, &id)?),
+        AdmitRevision {
+            task,
+            spec,
+            policy,
+            head,
+        } => codex_orchestrator::scheduler::admit_revision(&root, &task, &spec, &policy, &head)?,
+        Tasks {
+            action: Some(TaskAction::Check { strict }),
+        } => println!("{}", codex_orchestrator::queue::template(&root, strict)?),
+
         Candidate { execution } => {
             println!(
                 "{}",
@@ -566,6 +586,14 @@ async fn run_next(root: PathBuf, dry_run: bool, options: RunArgs) -> Outcome {
 }
 fn print_plan(plan: &codex_orchestrator::scheduler::TaskPlan) {
     for (id, status) in &plan.tasks {
+        println!(
+            "  {id} target={} head={} spec={} policy={} revision_required={}",
+            status.target_ref,
+            status.target_head,
+            status.spec,
+            status.policy,
+            status.revision_required
+        );
         let state = if status
             .blocked_reasons
             .iter()
@@ -989,6 +1017,7 @@ fn run_inspection(root: PathBuf, action: Option<TaskAction>) -> Outcome {
             project.config.defaults.effort,
             project.tasks.len()
         ),
+        Some(TaskAction::Check { .. }) => unreachable!(),
         Some(TaskAction::List) => {
             for task in &project.tasks {
                 println!(

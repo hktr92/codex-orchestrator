@@ -49,6 +49,34 @@ pub struct Recovery {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Supervise sequential work under a finite external owner policy.
+    RunQueue {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        policy: std::path::PathBuf,
+        #[arg(long, default_value = "codex")]
+        codex: std::path::PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read persisted decisions without contacting a provider.
+    QueueStatus {
+        #[arg(long)]
+        id: String,
+    },
+    /// Admit changed requirements at one exact target.
+    AdmitRevision {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        policy: String,
+        #[arg(long)]
+        head: String,
+    },
+
     /// Execute one task.
     Run {
         #[arg(long, value_parser = nonblank)]
@@ -175,6 +203,12 @@ pub enum ProjectAction {
 
 #[derive(Subcommand)]
 pub enum TaskAction {
+    /// Check the task graph and emit an owner policy template.
+    Check {
+        #[arg(long)]
+        strict: bool,
+    },
+
     List,
     Status,
     Plan,

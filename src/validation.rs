@@ -38,6 +38,7 @@ pub struct ValidationRequest {
     pub candidate_sha256: String,
     pub validation_policy_sha256: String,
     pub validation_commands: Vec<Vec<String>>,
+    pub acceptance: Vec<crate::project::AcceptanceCheck>,
     pub validation_timeout_seconds: u64,
     pub outcome: AgentOutcome,
 }
@@ -67,7 +68,7 @@ pub fn request_from_state(
     request_from_locked_state(&project_root, execution_id, &state)
 }
 
-fn request_from_locked_state(
+pub(crate) fn request_from_locked_state(
     project_root: &Path,
     execution_id: &str,
     state: &RepositoryState,
@@ -135,6 +136,7 @@ fn request_from_locked_state(
             .to_owned(),
         validation_policy_sha256: digest,
         validation_commands: effective.validation,
+        acceptance: task.metadata.acceptance.clone(),
         validation_timeout_seconds: timeout_seconds,
         outcome: AgentOutcome::CompletedUnvalidated,
     })
@@ -142,6 +144,10 @@ fn request_from_locked_state(
 
 #[derive(Clone, Debug, Serialize)]
 struct CommandEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    criterion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_matches: Option<bool>,
     argv: Vec<String>,
     exit_code: Option<i32>,
     duration_ms: u128,
@@ -192,7 +198,7 @@ fn git_text(path: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|_| format!("git {} returned non-UTF-8 output", args.join(" ")))
 }
 
-fn changed_paths(root: &Path) -> Result<BTreeSet<String>, String> {
+pub(crate) fn changed_paths(root: &Path) -> Result<BTreeSet<String>, String> {
     let output = git(
         root,
         &[
@@ -390,6 +396,7 @@ fn verify_spec_and_policy(project_root: &Path, report: &ValidationRequest) -> Re
         return Err("task specification changed since execution".into());
     }
     let effective = project.effective(task, None, None)?;
+    task.metadata.verify_oracles(&report.workspace_path)?;
     if effective.validation != report.validation_commands
         || project.config.runtime.command_timeout_seconds != report.validation_timeout_seconds
         || policy_digest(
@@ -427,6 +434,8 @@ fn verify_spec_and_policy(project_root: &Path, report: &ValidationRequest) -> Re
 async fn run_command(argv: &[String], cwd: &Path, deadline: Duration) -> CommandEvidence {
     let result = crate::preflight::run_command(argv, cwd, deadline).await;
     CommandEvidence {
+        criterion: None,
+        output_matches: None,
         argv: result.argv,
         exit_code: result.status,
         duration_ms: result.duration.as_millis(),
@@ -437,13 +446,29 @@ async fn run_command(argv: &[String], cwd: &Path, deadline: Duration) -> Command
 }
 
 async fn run_commands(
-    commands: &[Vec<String>],
+    report: &ValidationRequest,
     cwd: &Path,
     deadline: Duration,
 ) -> Vec<CommandEvidence> {
     let mut results = Vec::new();
-    for argv in commands {
-        let result = run_command(argv, cwd, deadline).await;
+    let commands = &report.validation_commands;
+    let offset = commands.len() - report.acceptance.len();
+    for (i, argv) in commands.iter().enumerate() {
+        let mut result = run_command(argv, cwd, deadline).await;
+        if let Err(e) = verify_spec_and_policy(cwd, report) {
+            result.error = Some(e);
+        }
+        if i >= offset {
+            let check = &report.acceptance[i - offset];
+            result.criterion = Some(check.criterion.clone());
+            if let Some(expected) = &check.expected_stdout {
+                let matches = result.stdout == *expected;
+                result.output_matches = Some(matches);
+                if !matches && result.error.is_none() {
+                    result.error = Some(format!("unexpected stdout for {}", check.criterion));
+                }
+            }
+        }
         let failed = result.error.is_some();
         results.push(result);
         if failed {
@@ -502,6 +527,17 @@ pub async fn admit_validate_commit(
     crate::project::ProjectConfig::require_single_repository(&project_root)?;
     let _lock =
         RepositoryState::lock_repository(&project_root).map_err(|error| error.to_string())?;
+    validate_locked(project_root, report, admission, &_lock).await
+}
+pub(crate) async fn validate_locked(
+    project_root: std::path::PathBuf,
+    report: &ValidationRequest,
+    admission: Admission,
+    _guard: &crate::state::RepositoryLock,
+) -> Result<ValidationOutcome, String> {
+    if !admission.admitted || report.outcome != AgentOutcome::CompletedUnvalidated {
+        return Err("explicit admission of a completed candidate required".into());
+    }
     let mut state = RepositoryState::open(&project_root).map_err(|error| error.to_string())?;
     let authoritative = request_from_locked_state(&project_root, &report.execution_id, &state)?;
     if &authoritative != report {
@@ -555,7 +591,7 @@ pub async fn admit_validate_commit(
     let mut phase = "candidate";
     let result = async {
         candidate_results =
-            run_commands(&report.validation_commands, &repository.root, deadline).await;
+            run_commands(report, &repository.root, deadline).await;
         log_command_phase(
             &mut state,
             &report.execution_id,
@@ -644,7 +680,7 @@ pub async fn admit_validate_commit(
         let commit_tree = git_text(&repository.root, &["rev-parse", "HEAD^{tree}"])?;
         phase = "post-commit";
         committed_results =
-            run_commands(&report.validation_commands, &repository.root, deadline).await;
+            run_commands(report, &repository.root, deadline).await;
         log_command_phase(
             &mut state,
             &report.execution_id,
@@ -821,7 +857,7 @@ pub async fn retry_committed(
     }
     verify_spec_and_policy(&project.root, &report)?;
     let results = run_commands(
-        &report.validation_commands,
+        &report,
         &repo.root,
         Duration::from_secs(report.validation_timeout_seconds),
     )

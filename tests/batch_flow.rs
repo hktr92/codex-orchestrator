@@ -117,6 +117,9 @@ esac
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
     fn cli(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+    fn command(&self, args: &[&str]) -> Command {
         let path = std::env::var_os("PATH").unwrap();
         let real_git = std::env::split_paths(&path)
             .map(|p| p.join("git"))
@@ -126,16 +129,20 @@ esac
             std::iter::once(self.bin.clone()).chain(std::env::split_paths(&path)),
         )
         .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_codex-orchestrator"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codex-orchestrator"));
+        command
             .args(args)
             .arg("--root")
             .arg(&self.root)
             .env("PATH", paths)
             .env("REAL_GIT", real_git)
             .env("PR_STATE", self.parent.join("pr-state"))
-            .env("FAKE_APP_SERVER_MODE", "cli-completed-change")
-            .output()
-            .unwrap()
+            .env(
+                "FAKE_APP_SERVER_MODE",
+                fs::read_to_string(self.parent.join("mode"))
+                    .unwrap_or_else(|_| "cli-completed-change".into()),
+            );
+        command
     }
     fn state(&self) -> RepositoryState {
         RepositoryState::open(&self.root).unwrap()
@@ -229,4 +236,267 @@ fn check_publication_retry(f: &Fixture, first: &str, second: &str, batch: &str) 
     assert_eq!(f.state().count("provider_turns").unwrap(), 1);
     let dry = success(f.cli(&["next", "--dry-run"]));
     assert!(dry.contains(&format!("next: {second}")), "{dry}");
+}
+
+use serde_json::{Value, json};
+impl Fixture {
+    fn policy(&self, auto: bool) -> Value {
+        let mut value: Value =
+            serde_json::from_str(&success(self.cli(&["tasks", "check"]))).unwrap();
+        value["max_attempts"] = json!(2);
+        value["max_tasks"] = json!(2);
+        if auto {
+            for g in value["tasks"].as_object_mut().unwrap().values_mut() {
+                g["paths"] = json!(["src/generated.rs"]);
+            }
+        }
+        value
+    }
+    fn queue(&self, p: &Value, dry: bool) -> Output {
+        let path = self.parent.join("policy.json");
+        fs::write(&path, p.to_string()).unwrap();
+        let mut args = vec![
+            "run-queue",
+            "--id",
+            "q",
+            "--codex",
+            env!("CARGO_BIN_EXE_fake_app_server"),
+            "--policy",
+            path.to_str().unwrap(),
+        ];
+        if dry {
+            args.push("--dry-run")
+        }
+        self.cli(&args)
+    }
+    fn summary(&self) -> Value {
+        serde_json::from_str(&success(self.cli(&["queue-status", "--id", "q"]))).unwrap()
+    }
+    fn good_gh(&self) {
+        self.script(
+            "gh",
+            &fs::read_to_string(self.bin.join("gh"))
+                .unwrap()
+                .replace("exit 1", "exit 0"),
+        );
+    }
+}
+
+#[test]
+fn queue_preserves_pending_publication_and_reuses_pr() {
+    let f = Fixture::new();
+    let p = f.policy(true);
+    success(f.queue(&p, true));
+    assert!(!f.root.join(".git/orchestrator-task-state").exists());
+    let failed = f.queue(&p, false);
+    assert!(!failed.status.success(), "{:?}", failed);
+    let st = f.summary();
+    assert_eq!(st["attempts"][0]["publication"], "pending", "{st}");
+    assert_eq!(st["attempts"][0]["status"], "validated");
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.state().count("provider_turns").unwrap(), 1);
+    success(f.cli(&["publish-only", "--task", "B3-0001"]));
+    success(f.queue(&p, false));
+    let st = f.summary();
+    assert_eq!(st["reason"], "all_done", "{st}");
+    assert_eq!(
+        st["attempts"][1]["commit"],
+        f.remote_head("refs/heads/batch/b3")
+    );
+    assert_eq!(f.state().count("validation_evidence").unwrap(), 2);
+    assert_eq!(
+        fs::read_to_string(f.parent.join("pr-state")).unwrap(),
+        "create\n"
+    );
+}
+
+#[test]
+fn manual_pause_restart_and_explicit_admission() {
+    let f = Fixture::new();
+    fs::write(f.parent.join("mode"), "cli-queue-item").unwrap();
+    f.good_gh();
+    let p = f.policy(false);
+    success(f.queue(&p, false));
+    let st = f.summary();
+    assert_eq!(st["reason"], "manual_review", "{st}");
+    assert_eq!(
+        st["attempts"][0]["worker"]["report"]["status"],
+        "implemented"
+    );
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.state().count("provider_turns").unwrap(), 1);
+    success(f.cli(&[
+        "validate",
+        "--execution",
+        st["attempts"][0]["execution"].as_str().unwrap(),
+        "--admit",
+        "--scope",
+        "src/generated.rs",
+    ]));
+    success(f.queue(&p, false));
+    assert_eq!(f.summary()["attempts"][1]["task"], "B3-0002");
+}
+#[test]
+fn queue_denies_unapproved_paths_and_unsupported_quota() {
+    let f = Fixture::new();
+    let mut p = f.policy(true);
+    p["tasks"]["B3-0001"]["paths"] = json!(["tasks/B3-0001.md"]);
+    assert!(!f.queue(&p, true).status.success());
+    p["tasks"]["B3-0001"]["paths"] = json!(["src/other.rs"]);
+    success(f.queue(&p, false));
+    assert_eq!(f.summary()["reason"], "scope_mismatch");
+    assert_eq!(f.state().count("validation_evidence").unwrap(), 0);
+    let f = Fixture::new();
+    let mut p = f.policy(true);
+    p["max_used_percent"] = json!(80);
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.summary()["reason"], "quota_unknown");
+    assert_eq!(f.state().count("provider_turns").unwrap(), 0);
+}
+#[test]
+fn queue_stops_at_exact_observed_budget_and_rechecks_after_restart() {
+    let f = Fixture::new();
+    f.good_gh();
+    let mut p = f.policy(true);
+    p["max_tokens"] = json!(13);
+    for _ in 0..2 {
+        assert!(!f.queue(&p, false).status.success());
+        let st = f.summary();
+        assert_eq!(st["reason"], "token_limit", "{st}");
+        assert_eq!(st["tokens"]["observed"], 13);
+        assert_eq!(f.state().count("provider_turns").unwrap(), 1);
+    }
+    p["max_tokens"] = json!(14);
+    assert!(!f.queue(&p, false).status.success());
+}
+#[test]
+fn queue_continues_incomplete_once_with_next_advertised_effort() {
+    let f = Fixture::new();
+    f.good_gh();
+    fs::write(f.parent.join("mode"), "cli-queue-adaptive").unwrap();
+    let mut p = f.policy(true);
+    p["tasks"]["B3-0001"]["efforts"] = json!(["medium", "high"]);
+    let out = f.queue(&p, false);
+    let st = f.summary();
+    assert_eq!(st["reason"], "attempt_limit", "{st} {out:?}");
+    assert_eq!(st["attempts"][1]["previous"], st["attempts"][0]["attempt"]);
+    assert_eq!(st["attempts"][1]["effort"], "high");
+    assert_eq!(
+        st["attempts"][1]["worker"]["report"]["status"],
+        "implemented"
+    );
+    assert_eq!(f.state().count("validation_evidence").unwrap(), 1);
+}
+
+#[test]
+fn ctrl_c_without_terminal_confirmation_keeps_reservation() {
+    use std::{process::Stdio, thread, time::Duration};
+    let f = Fixture::new();
+    let p = f.policy(true);
+    fs::write(f.parent.join("mode"), "cli-queue-wait").unwrap();
+    let path = f.parent.join("policy.json");
+    fs::write(&path, p.to_string()).unwrap();
+    let mut child = f
+        .command(&[
+            "run-queue",
+            "--id",
+            "q",
+            "--codex",
+            env!("CARGO_BIN_EXE_fake_app_server"),
+            "--policy",
+            path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let candidate = f.parent.join("repo-worktrees/b3/src/generated.rs");
+    for _ in 0..500 {
+        if candidate.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20))
+    }
+    if !candidate.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("queue did not dispatch")
+    }
+    assert!(RepositoryState::lock_repository(&f.root).is_err());
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for _ in 0..600 {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20))
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("queue did not stop")
+    }
+    let st = f.summary();
+    assert_eq!(st["reason"], "unknown", "{st}");
+    assert!(candidate.is_file());
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.state().count("provider_turns").unwrap(), 1);
+}
+
+#[test]
+fn successful_worker_cannot_override_a_wrong_answer() {
+    let f = Fixture::new();
+    let spec = f.root.join("tasks/B3-0001.md");
+    fs::write(&spec,fs::read_to_string(&spec).unwrap().replacen('{',r#"{"acceptance":[{"criterion":"exact total","command":["/bin/echo","41"],"expected_stdout":"42\n"}],"#,1)).unwrap();
+    f.git(&["commit", "-am", "pin expected total"]);
+    f.git(&["push", "origin", "main"]);
+    let p = f.policy(true);
+    assert!(!f.queue(&p, false).status.success());
+    let st = f.summary();
+    assert_eq!(
+        st["attempts"][0]["worker"]["report"]["status"],
+        "implemented"
+    );
+    assert_eq!(st["attempts"][0]["status"], "validation_failed");
+    assert_eq!(f.state().count("validation_evidence").unwrap(), 0);
+    assert_eq!(
+        f.remote_head("refs/heads/batch/b3"),
+        f.git(&["rev-parse", "HEAD"])
+    );
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.state().count("provider_turns").unwrap(), 1);
+}
+
+#[test]
+fn overrun_and_duplicate_turn_identity_are_not_extra_budget() {
+    let f = Fixture::new();
+    f.good_gh();
+    let mut p = f.policy(true);
+    p["max_tokens"] = json!(12);
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.summary()["tokens"]["overrun"], true);
+    let f = Fixture::new();
+    f.good_gh();
+    let p = f.policy(true);
+    success(f.queue(&p, false));
+    let st = f.summary();
+    // Both fake sessions deliberately reuse the same provider thread and turn ID.
+    assert_eq!(st["tasks_validated"], 2);
+    assert!(st["tokens"]["observed"].is_null());
+}
+
+#[test]
+fn dry_run_rejects_missing_criteria_and_capability_denial_never_dispatches() {
+    let f = Fixture::new();
+    assert!(!f.cli(&["tasks", "check", "--strict"]).status.success());
+    let mut p = f.policy(true);
+    p["tasks"]["B3-0001"]["efforts"] = json!(["medium", "xhigh"]);
+    assert!(!f.queue(&p, false).status.success());
+    assert_eq!(f.summary()["reason"], "unsupported_effort");
+    assert_eq!(f.state().count("provider_turns").unwrap(), 0);
 }

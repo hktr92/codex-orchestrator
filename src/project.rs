@@ -87,10 +87,14 @@ pub struct TaskMetadata {
     pub preflight: Vec<Vec<String>>,
     pub validation: Vec<Vec<String>>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceCheck {
     pub criterion: String,
+    #[serde(default, deserialize_with = "expected_stdout")]
+    pub expected_stdout: Option<String>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub oracles: BTreeMap<String, String>,
     pub command: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -126,7 +130,7 @@ pub struct EffectiveTask {
 fn invalid(message: impl Into<String>) -> String {
     message.into()
 }
-fn valid_effort(s: &str) -> bool {
+pub(crate) fn valid_effort(s: &str) -> bool {
     matches!(
         s,
         "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
@@ -336,6 +340,7 @@ impl Project {
         model_override: Option<&str>,
         effort_override: Option<&str>,
     ) -> Result<EffectiveTask, String> {
+        task.metadata.verify_oracles(&self.root)?;
         let model = model_override
             .or(task.metadata.codex.model.as_deref())
             .unwrap_or(&self.config.defaults.model)
@@ -373,6 +378,9 @@ impl Project {
     }
 }
 // Explicit null must not be interpreted as implicit authorization of root.
+fn expected_stdout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
 fn declared_targets<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Vec<String>>, D::Error> {
@@ -429,6 +437,24 @@ pub fn parse_task(bytes: &[u8]) -> Result<TaskMetadata, String> {
             return Err(format!("empty or duplicate acceptance criterion {name:?}"));
         }
         validate_commands(std::slice::from_ref(&check.command), "acceptance")?;
+        if let Some(value) = &check.expected_stdout
+            && (value.trim().is_empty()
+                || value.len() >= crate::preflight::MAX_OUTPUT_BYTES
+                || value.contains('\u{fffd}'))
+        {
+            return Err(format!("invalid expected_stdout for {name}"));
+        }
+        for (path, digest) in &check.oracles {
+            if !safe_relative_path(path)
+                || path.split('/').any(|p| p == ".git")
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            {
+                return Err(format!("invalid oracle pin {path:?} for {name}"));
+            }
+        }
     }
     let mut deps = BTreeSet::new();
     for dep in &m.depends_on {
@@ -459,6 +485,26 @@ fn valid_task_id(s: &str) -> bool {
 }
 
 impl TaskMetadata {
+    pub fn verify_oracles(&self, root: &Path) -> Result<(), String> {
+        for check in &self.acceptance {
+            for (path, pin) in &check.oracles {
+                let file = root.join(path);
+                if !file.is_file() || file.canonicalize().map_err(|e| e.to_string())? != file {
+                    return Err(format!("missing or symlinked oracle {path}"));
+                }
+                let mut digest = Sha256::new();
+                std::io::copy(
+                    &mut fs::File::open(&file).map_err(|e| e.to_string())?,
+                    &mut digest,
+                )
+                .map_err(|e| e.to_string())?;
+                if format!("{:x}", digest.finalize()) != *pin {
+                    return Err(format!("oracle changed: {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
     /// Preserve numbered B batches. Other namespaces default to a fresh branch per task.
     pub fn batch_key(&self) -> &str {
         if let Some(key) = &self.batch {
@@ -475,6 +521,31 @@ impl TaskMetadata {
     }
 }
 
+/// Repeated keys must not silently replace pins or grants in an owner document.
+pub(crate) fn unique_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, T>, D::Error> {
+    struct Unique<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Unique<T> {
+        type Value = BTreeMap<String, T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("object with distinct keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut a: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((key, value)) = a.next_entry()? {
+                if out.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate owner key"));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

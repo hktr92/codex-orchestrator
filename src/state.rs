@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 pub const MAX_LOG_EVENTS: i64 = 1000;
 pub const MAX_LOG_DETAIL_BYTES: usize = 2048;
@@ -1506,6 +1506,12 @@ fn migrate(connection: &mut Connection) -> Result<(), StateError> {
         let tx = connection.transaction()?;
         tx.execute_batch("ALTER TABLE commit_intents ADD COLUMN evidence TEXT; CREATE TABLE abandoned_executions(execution_id TEXT PRIMARY KEY REFERENCES executions(id),reason TEXT NOT NULL,created_at INTEGER NOT NULL);")?;
         tx.pragma_update(None, "user_version", 8)?;
+        tx.commit()?;
+    }
+    if version < 9 {
+        let tx = connection.transaction()?;
+        tx.execute_batch(include_str!("../migrations/009_supervision.sql"))?;
+        tx.pragma_update(None, "user_version", 9)?;
         tx.commit()?;
     }
     Ok(())

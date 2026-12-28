@@ -115,7 +115,7 @@ fn main() {
                     );
                 }
                 "model/list" => emit(
-                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}]}}),
+                    json!({"id":id,"result":{"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"},{"reasoningEffort":"high","description":"High"}]}]}}),
                 ),
                 "account/read" | "account/rateLimits/read" => {
                     emit(json!({"id":id,"error":{"code":-32601,"message":"unavailable"}}))
@@ -158,11 +158,16 @@ fn main() {
                         }
                         continue;
                     }
-                    if mode == "cli-completed-change" {
+                    if mode == "cli-completed-change" || mode.starts_with("cli-queue") {
                         let cwd = std::path::Path::new(message["params"]["cwd"].as_str().unwrap());
                         std::fs::create_dir_all(cwd.join("src")).unwrap();
-                        std::fs::write(cwd.join("src/generated.rs"), "pub fn fixture() {}\n")
-                            .unwrap();
+                        let file = cwd.join("src/generated.rs");
+                        let body = if file.exists() {
+                            "pub fn second() {}\n"
+                        } else {
+                            "pub fn fixture() {}\n"
+                        };
+                        std::fs::write(file, body).unwrap();
                     }
                     if mode == "cli-progress" {
                         let thread_id = &message["params"]["threadId"];
@@ -195,6 +200,34 @@ fn main() {
                         );
                     }
                     let mut params = json!({"threadId":message["params"]["threadId"],"turn":{"id":turn_id,"status":"completed","items":[]}});
+                    if message["params"]["outputSchema"]["type"] == "object" {
+                        let incomplete =
+                            mode == "cli-queue-adaptive" && message["params"]["effort"] == "medium";
+                        let claim = if incomplete {
+                            "incomplete"
+                        } else {
+                            "implemented"
+                        };
+                        let remaining = if incomplete { vec!["finish"] } else { vec![] };
+                        let report = json!({"version":1,"status":claim,"summary":"fixture","remaining":remaining,"checks":[]});
+                        params["turn"]["items"] = json!([{"type":"agentMessage","phase":"final_answer","text":report.to_string()}]);
+                        if mode == "cli-queue-item" {
+                            emit(
+                                json!({"method":"item/completed","params":{"threadId":message["params"]["threadId"],"turnId":turn_id,"item":params["turn"]["items"][0]}}),
+                            );
+                            params["turn"]["items"] = json!([]);
+                        }
+                        if mode == "cli-queue-wait" {
+                            emit(
+                                json!({"method":"item/agentMessage/delta","params":{"threadId":message["params"]["threadId"],"turnId":turn_id,"delta":"waiting"}}),
+                            );
+                            continue;
+                        }
+                        let usage = json!({"inputTokens":10,"cachedInputTokens":2,"outputTokens":3,"reasoningOutputTokens":1,"totalTokens":13});
+                        emit(
+                            json!({"method":"thread/tokenUsage/updated","params":{"threadId":message["params"]["threadId"],"turnId":turn_id,"tokenUsage":{"last":usage,"total":usage}}}),
+                        );
+                    }
                     if mode == "cli-interrupted" {
                         params["turn"]["status"] = json!("interrupted");
                     }

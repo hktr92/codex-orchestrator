@@ -77,6 +77,11 @@ impl TaskGraph {
 
 #[derive(Clone, Debug, Default)]
 pub struct Readiness {
+    pub target_ref: String,
+    pub target_head: String,
+    pub spec: String,
+    pub policy: String,
+    pub revision_required: bool,
     pub eligible: bool,
     pub validated: bool,
     pub blocked_reasons: Vec<String>,
@@ -381,11 +386,32 @@ fn evaluate_task(
         &effective.validation,
         project.config.runtime.command_timeout_seconds,
     )?;
-    let target_ref = intended_ref(project, task, repository, target_branch)?;
-    let target = resolve_ref(repository, &target_ref)?;
+    let mut target_ref = intended_ref(project, task, repository, target_branch)?;
+    let mut target = resolve_ref(repository, &target_ref)?;
+    let mut validated = has_valid_evidence(project, task, repository, &target, store, false)?;
+    if !validated
+        && target_branch.is_none()
+        && project.config.workspace.strategy == "batch-worktree"
+    {
+        let base_ref = format!("refs/heads/{}", project.config.base_branch);
+        let base = resolve_ref(repository, &base_ref)?;
+        if is_ancestor(repository, &target, &base)?
+            && has_valid_evidence(project, task, repository, &base, store, false)?
+        {
+            target = base;
+            target_ref = base_ref;
+            validated = true;
+        }
+    }
+    let mut stale = false;
     let mut result = Readiness {
         eligible: true,
-        validated: false,
+        validated,
+        target_ref: target_ref.clone(),
+        target_head: target.clone(),
+        spec: task.sha256.clone(),
+        policy: policy.clone(),
+        revision_required: false,
         blocked_reasons: Vec::new(),
     };
     for status in store.unresolved(&task.metadata.id)? {
@@ -429,11 +455,19 @@ fn evaluate_task(
             continue;
         }
         if ev.spec_sha256 != task.sha256 {
-            observed.insert("stale task specification evidence".into());
+            stale = true;
+            observed.insert(format!(
+                "stale task specification evidence {} -> {}",
+                ev.spec_sha256, task.sha256
+            ));
             continue;
         }
         if ev.validation_policy_sha256 != policy || row.policy_revision != policy {
-            observed.insert("stale validation policy evidence".into());
+            stale = true;
+            observed.insert(format!(
+                "stale validation policy evidence {} -> {}",
+                ev.validation_policy_sha256, policy
+            ));
             continue;
         }
         if ev.commit_head != row.code_head {
@@ -449,19 +483,8 @@ fn evaluate_task(
             continue;
         }
     }
-    result.blocked_reasons.extend(observed);
-    result.validated = has_valid_evidence(project, task, repository, &target, store, false)?;
-    // A retired merged batch may point to an older commit than the integrated
-    // base on which the owner revalidated its historical result.
-    let base_ref = format!("refs/heads/{}", project.config.base_branch);
-    if !result.validated
-        && target_branch.is_none()
-        && project.config.workspace.strategy == "batch-worktree"
-    {
-        let base = resolve_ref(repository, &base_ref)?;
-        if is_ancestor(repository, &target, &base)? {
-            result.validated = has_valid_evidence(project, task, repository, &base, store, false)?;
-        }
+    if !validated {
+        result.blocked_reasons.extend(observed);
     }
     if store.legacy_pending {
         result.eligible = false;
@@ -492,6 +515,23 @@ fn evaluate_task(
         if !has_valid_evidence(project, dep, repository, &target, store, cross_batch)? {
             result.eligible = false;
             result.blocked_reasons.push(format!("dependency {dependency} lacks current successful evidence reachable from {target_ref}"));
+        }
+    }
+    if result.eligible
+        && stale
+        && !validated
+        && let Some(c) = &store.connection
+    {
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let approved=version>=9 && c.query_row("SELECT EXISTS(SELECT 1 FROM revision_admissions WHERE task=?1 AND spec=?2 AND policy=?3 AND head=?4)",rusqlite::params![task.metadata.id,task.sha256,policy,target],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+        if !approved {
+            result.revision_required = true;
+            result.eligible = false;
+            result
+                .blocked_reasons
+                .push("revision requires owner admission".into());
         }
     }
     Ok(result)
@@ -709,6 +749,33 @@ fn is_ancestor(root: &Path, commit: &str, descendant: &str) -> Result<bool, Stri
             String::from_utf8_lossy(&output.stderr).trim()
         )),
     }
+}
+
+pub fn admit_revision(
+    root: &Path,
+    task: &str,
+    spec: &str,
+    policy: &str,
+    head: &str,
+) -> Result<(), String> {
+    let project = Project::load(root)?;
+    let _lock =
+        crate::state::RepositoryState::lock_repository(&project.root).map_err(|e| e.to_string())?;
+    let store = EvidenceStore::open(&project.root)?;
+    let plan = plan(&project, &project.root, None, &store)?;
+    let r = plan.tasks.get(task).ok_or("unknown task")?;
+    if !r.revision_required || r.spec != spec || r.policy != policy || r.target_head != head {
+        return Err("no matching pending revision at this exact HEAD".into());
+    }
+    let state = crate::state::RepositoryState::open(&project.root).map_err(|e| e.to_string())?;
+    state
+        .connection()
+        .execute(
+            "INSERT INTO revision_admissions VALUES(?1,?2,?3,?4)",
+            [task, spec, policy, head],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]
